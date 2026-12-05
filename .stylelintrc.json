@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json.schemastore.org/stylelintrc.json",
+  "extends": ["stylelint-config-standard"],
+  "ignoreFiles": [
+    "**/node_modules/**",
+    "**/bin/**",
+    "**/obj/**",
+    "**/out/**",
+    "**/publish/**",
+    "**/vendor/**",
+    "**/lib/**",
+    "**/*.css"
+  ],
+  "overrides": [
+    {
+      "files": ["**/*.html"],
+      "customSyntax": "postcss-html"
+    },
+    {
+      "files": ["**/*.scss", "**/*.sass"],
+      "extends": ["stylelint-config-standard-scss"],
+      "rules": {
+        "scss/dollar-variable-empty-line-before": null,
+        "scss/double-slash-comment-empty-line-before": null,
+        "scss/comment-no-empty": null
+      }
+    }
+  ],
+  "rules": {
+    "no-descending-specificity": null,
+    "selector-class-pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*(__[a-z0-9]+(-[a-z0-9]+)*)?(--[a-z0-9]+(-[a-z0-9]+)*)?$",
+    "value-keyword-case": ["lower", { "ignoreKeywords": ["currentColor", "Georgia"] }],
+    "rule-empty-line-before": null,
+    "declaration-empty-line-before": null,
+    "custom-property-empty-line-before": null,
+    "comment-empty-line-before": null,
+    "at-rule-empty-line-before": null
+  }
+}
