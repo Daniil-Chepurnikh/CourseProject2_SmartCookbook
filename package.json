@@ -1,0 +1,45 @@
+{
+  "name": "course-project2-smart-cookbook",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Единый (корневой) набор инструментов качества для CourseProject2_SmartCookbook: C#/.NET бэкенд + статические сайты Contacts и FAQ.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.19.0",
+    "npm": ">=10.0.0"
+  },
+  "scripts": {
+    "build:css": "sass --no-source-map --load-path=styles Contacts:Contacts FAQ:FAQ",
+    "watch:css": "sass --watch --no-source-map --load-path=styles Contacts:Contacts FAQ:FAQ",
+    "lint": "run-s -c lint:cs lint:web",
+    "lint:cs": "dotnet format \"CourseProject2_SmartCookbook.slnx\" --verify-no-changes",
+    "lint:web": "run-s -c lint:js lint:css lint:html format:check",
+    "lint:js": "eslint . --max-warnings=0",
+    "lint:css": "stylelint \"**/*.{scss,sass,css,html}\" --allow-empty-input",
+    "lint:html": "html-validate \"**/*.html\"",
+    "format": "run-s -c format:cs format:web",
+    "format:cs": "dotnet format \"CourseProject2_SmartCookbook.slnx\"",
+    "format:web": "prettier --write .",
+    "format:check": "prettier --check .",
+    "fix": "run-s -c fix:cs fix:js fix:css format:web",
+    "fix:cs": "dotnet format \"CourseProject2_SmartCookbook.slnx\"",
+    "fix:css": "stylelint \"**/*.{scss,sass,css,html}\" --fix --allow-empty-input",
+    "fix:js": "eslint . --fix"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.1.9",
+    "eslint-plugin-html": "8.2.1",
+    "globals": "17.15.0",
+    "html-validate": "11.25.0",
+    "npm-run-all2": "9.1.0",
+    "postcss": "8.5.34",
+    "postcss-html": "2.0.1",
+    "prettier": "3.10.2",
+    "sass": "1.108.2",
+    "stylelint": "18.2.0",
+    "stylelint-config-standard": "41.1.0",
+    "stylelint-config-standard-scss": "18.0.0"
+  }
+}
