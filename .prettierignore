@@ -1,0 +1,42 @@
+# Артефакты сборки и кэши
+bin/
+obj/
+out/
+publish/
+node_modules/
+.vs/
+.idea/
+
+# CSS в этом репозитории — артефакт сборки SCSS (`npm run build:css`), поэтому его
+# не форматируем и не линтим: править нужно .scss, а .css перегенерировать.
+# Если понадобится писать чистый CSS руками — уберите эту строку.
+**/*.css
+
+# Файлы, которые пишет Visual Studio / SDK (форматировать бессмысленно и вредно)
+package-lock.json
+project.assets.json
+*.nuget.g.props
+*.nuget.g.targets
+*.csproj
+*.props
+*.targets
+*.sln
+*.slnx
+*.slnf
+*.resx
+*.Designer.cs
+Migrations/
+
+# Минифицированные и сторонние ресурсы
+*.min.js
+*.min.css
+vendor/
+lib/
+
+# Служебное
+.git/
+*.gif
+*.ico
+*.png
+*.jpg
+*.svg
