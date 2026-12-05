@@ -1,0 +1,53 @@
+{
+  // Настройки только для веб-части: Contacts/, FAQ/, styles/ и корневые конфиги.
+  // C# в этом репозитории пишется из Visual Studio, а студия сама читает .editorconfig
+  // и Directory.Build.props, поэтому секций C# и привязки решения здесь намеренно нет.
+  //
+  // Форматирование и линтинг берутся из корневых конфигов, поэтому в подпапках
+  // ничего дополнительно настраивать не нужно.
+
+  // Переносы строк и пробелы — как в .editorconfig / .gitattributes
+  "files.eol": "\n",
+  "files.insertFinalNewline": true,
+  "files.trimFinalNewlines": true,
+  "files.trimTrailingWhitespace": true,
+
+  "editor.rulers": [120],
+  "editor.guides.bracketPairs": "active",
+  "editor.formatOnSave": true,
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": "explicit",
+    "source.fixAll.stylelint": "explicit"
+  },
+
+  // Единственный форматтер — Prettier
+  "[javascript]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[html]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[css]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[scss]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[json]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[jsonc]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[yaml]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+  "[markdown]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+
+  // Файлы MSBuild переписывает Visual Studio — не форматируем их при сохранении
+  "[xml]": { "editor.formatOnSave": false },
+
+  // ESLint: плоский конфиг, включая JS внутри HTML-страниц
+  "eslint.useFlatConfig": true,
+  "eslint.probe": ["javascript", "html"],
+  "eslint.validate": ["javascript", "html"],
+
+  // Stylelint: SCSS и CSS внутри <style> в HTML.
+  // Обычный .css в репозитории — артефакт сборки SCSS, он исключён в .stylelintrc.json.
+  "stylelint.validate": ["scss", "sass", "html"],
+
+  // Встроенные проверки VS Code дублируют ESLint/Stylelint
+  "html.validate.scripts": false,
+  "html.validate.styles": false,
+
+  "explorer.fileNesting.enabled": true,
+  "explorer.fileNesting.patterns": {
+    "package.json": "package-lock.json, .prettierrc.json, .prettierignore, eslint.config.mjs, .stylelintrc.json, .htmlvalidate.json, .htmlvalidateignore"
+  }
+}

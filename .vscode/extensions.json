@@ -1,0 +1,10 @@
+{
+  // Только расширения для веб-части. C# ведётся в Visual Studio,
+  // поэтому C# Dev Kit здесь не рекомендуется.
+  "recommendations": [
+    "esbenp.prettier-vscode",
+    "dbaeumer.vscode-eslint",
+    "stylelint.vscode-stylelint",
+    "html-validate.htmlvalidate-vscode"
+  ]
+}
