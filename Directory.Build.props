@@ -1,0 +1,38 @@
+<!--
+  Единые настройки сборки и статического анализа для ВСЕХ проектов решения.
+  Directory.Build.props подхватывается автоматически любым проектом в этой папке
+  и в любой вложенной папке, поэтому новые проекты получают тот же набор правил
+  без дублирования в .csproj.
+-->
+<Project>
+
+  <PropertyGroup>
+    <!-- Язык и safety-настройки одинаковы для всех проектов -->
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <!-- Встроенные анализаторы .NET (Microsoft.CodeAnalysis.NetAnalyzers идут с SDK, ставить не нужно) -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <RunAnalyzersDuringBuild>true</RunAnalyzersDuringBuild>
+    <RunAnalyzersDuringLiveAnalysis>true</RunAnalyzersDuringLiveAnalysis>
+
+    <!-- Правила стиля из .editorconfig становятся предупреждениями при сборке и в `dotnet format` -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+
+    <!-- XML-документация включена только для того, чтобы анализатор видел IDE0005
+         (неиспользуемые using'и). Требовать комментариев у всех public-членов не нужно. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <!-- Предупреждения не ломают сборку: их видно в Error List студии,
+         а строгую проверку запускает `npm run lint` -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <CodeAnalysisTreatWarningsAsErrors>false</CodeAnalysisTreatWarningsAsErrors>
+
+    <!-- Стабильный повторяемый вывод -->
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+</Project>
