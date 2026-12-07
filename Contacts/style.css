@@ -1,0 +1,33 @@
+@keyframes snowfall {
+  0% {
+    transform: translateY(0);
+  }
+  100% {
+    transform: translateY(calc(100vh + 1.5em));
+  }
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  --main-text-color: rgb(46, 35, 25);
+  --accent-color: rgb(15, 66, 122);
+  font-size: clamp(1rem, 0.8rem + 1vw, 1.25rem);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: rgb(249, 246, 240);
+}
+
+main {
+  flex: 1;
+}
+
+footer {
+  font-size: 1rem;
+  color: var(--accent-color);
+}
