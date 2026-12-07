@@ -1,0 +1,73 @@
+
+# CodeQL Advanced — автоматический анализ безопасности проекта
+
+name: "CodeQL Advanced"
+
+# События, при которых запускается анализ
+on:
+  # При отправке изменений в любую ветку
+  push:
+
+  # При создании и обновлении Pull Request
+  pull_request:
+
+  # Возможность запустить анализ вручную
+  workflow_dispatch:
+
+  # Автоматический анализ каждый понедельник в 19:20 UTC
+  schedule:
+    - cron: '20 19 * * 1'
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+
+    # Используем Ubuntu для запуска анализа
+    runs-on: ubuntu-latest
+
+    # Права, необходимые для работы CodeQL
+    permissions:
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+
+    # Каждый язык анализируется независимо
+    strategy:
+      fail-fast: false
+
+      matrix:
+        include:
+          # Анализ C#
+          - language: csharp
+            build-mode: autobuild
+
+          # Анализ JavaScript и TypeScript
+          - language: javascript-typescript
+            build-mode: none
+
+          # Анализ конфигураций GitHub Actions
+          - language: actions
+            build-mode: none
+
+    steps:
+      # Получение исходного кода репозитория
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Инициализация CodeQL
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+          # При необходимости можно включить дополнительные
+          # наборы правил для расширенного анализа:
+          # queries: security-extended
+
+      # Выполнение анализа и публикация результатов
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
