@@ -3,16 +3,6 @@ $color-accent: rgb(15 66 122);
 $color-bg: rgb(249 246 240);
 $font-main: "Noto Sans", sans-serif;
 
-@keyframes snowfall {
-  0% {
-    transform: translateY(0);
-  }
-
-  100% {
-    transform: translateY(calc(100vh + 1.5em));
-  }
-}
-
 *,
 *::before,
 *::after {
@@ -25,6 +15,26 @@ html {
 
   font-size: clamp(1rem, 0.8rem + 1vw, 1.25rem);
   scroll-behavior: smooth;
+}
+
+h1,
+h2 {
+  margin-bottom: 0;
+  color: var(--accent-color);
+}
+
+h1 {
+  margin-top: 1rem;
+  padding: 0 0 3rem 1vw;
+  font-size: 2.4rem;
+  font-weight: bold;
+}
+
+h2 {
+  margin-top: 0;
+  padding: 0 0 0 2vw;
+  font-size: 1.5rem;
+  font-weight: 400;
 }
 
 body {
