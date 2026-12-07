@@ -10,8 +10,8 @@ $font-main: "Noto Sans", sans-serif;
 }
 
 html {
-  --main-text-color: #{$color-text};
-  --accent-color: #{$color-accent};
+  //--main-text-color: #{$color-text};
+ // --accent-color: #{$color-accent};
 
   font-size: clamp(1rem, 0.8rem + 1vw, 1.25rem);
   scroll-behavior: smooth;
@@ -20,7 +20,7 @@ html {
 h1,
 h2 {
   margin-bottom: 0;
-  color: var(--accent-color);
+  color: #{$color-accent};
 }
 
 h1 {
