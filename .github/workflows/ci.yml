@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (.NET)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore CourseProject2_SmartCookbook.slnx
+
+      - name: Build solution (Release)
+        run: dotnet build CourseProject2_SmartCookbook.slnx --configuration Release --no-restore
+
+      - name: Check C# formatting
+        run: dotnet format CourseProject2_SmartCookbook.slnx --verify-no-changes --no-restore
+
+      - name: Detect test projects
+        id: detect-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_tests=false
+          while IFS= read -r -d '' project; do
+            if grep -qiE 'Microsoft\.NET\.Test\.SDK|<IsTestProject>[[:space:]]*true' "$project"; then
+              echo "Найден тестовый проект: $project"
+              has_tests=true
+            fi
+          done < <(find . -name '*.csproj' -not -path '*/bin/*' -not -path '*/obj/*' -print0)
+          echo "has_tests=$has_tests" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        if: steps.detect-tests.outputs.has_tests == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' project; do
+            if grep -qiE 'Microsoft\.NET\.Test\.SDK|<IsTestProject>[[:space:]]*true' "$project"; then
+              echo "Запуск тестов: $project"
+              dotnet test "$project" --configuration Release --verbosity normal
+            fi
+          done < <(find . -name '*.csproj' -not -path '*/bin/*' -not -path '*/obj/*' -print0)
+
+      - name: Report skipped tests
+        if: steps.detect-tests.outputs.has_tests != 'true'
+        shell: bash
+        run: |
+          echo "::notice title=Тесты пропущены::Тестовые проекты не найдены, этап dotnet test не выполнялся."
+          {
+            echo "### Тесты не запускались"
+            echo ""
+            echo "В репозитории не найдено тестовых проектов (ссылка на \`Microsoft.NET.Test.Sdk\` или \`<IsTestProject>true</IsTestProject>\`)."
+            echo "После добавления тестового проекта CI автоматически начнёт запускать его."
+          } >> "$GITHUB_STEP_SUMMARY"
