@@ -15,10 +15,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  detect:
+    name: Detect technology stacks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_backend: ${{ steps.detect.outputs.has_backend }}
+      backend_solutions: ${{ steps.detect.outputs.backend_solutions }}
+      backend_test_projects: ${{ steps.detect.outputs.backend_test_projects }}
+      has_frontend: ${{ steps.detect.outputs.has_frontend }}
+      frontend_roots: ${{ steps.detect.outputs.frontend_roots }}
+      frontend_package_manager: ${{ steps.detect.outputs.frontend_package_manager }}
+      node_version: ${{ steps.detect.outputs.node_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Detect stacks
+        id: detect
+        run: bash scripts/ci/detect.sh
+
+      - name: Report detection results
+        if: always()
+        run: |
+          {
+            echo '### Обнаруженные технологические стеки'
+            echo ''
+            echo '| Направление | Состояние | Детали |'
+            echo '| --- | --- | --- |'
+            if [ '${{ steps.detect.outputs.has_backend }}' = 'true' ]; then
+              echo "| Backend (C# / .NET) | Обнаружен | Решения: \`${{ steps.detect.outputs.backend_solutions }}\` |"
+              if [ -n '${{ steps.detect.outputs.backend_test_projects }}' ]; then
+                echo "| Backend-тесты | Обнаружены | \`${{ steps.detect.outputs.backend_test_projects }}\` |"
+              else
+                echo '| Backend-тесты | Not Configured | Тестовые проекты .NET не найдены, `dotnet test` не выполняется |'
+              fi
+            else
+              echo '| Backend (C# / .NET) | Not Configured | Решения и проекты .NET не найдены |'
+            fi
+            if [ '${{ steps.detect.outputs.has_frontend }}' = 'true' ]; then
+              echo "| Frontend (HTML / SCSS / TypeScript / Vite) | Обнаружен | Корни пакетов: \`${{ steps.detect.outputs.frontend_roots }}\`, менеджер: \`${{ steps.detect.outputs.frontend_package_manager }}\`, Node.js: \`${{ steps.detect.outputs.node_version }}\` |"
+            else
+              echo '| Frontend (HTML / SCSS / TypeScript / Vite) | Not Configured | `package.json` не найден: lint, typecheck, тесты и сборка Vite пока не выполняются |'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  backend:
     name: Build and test (.NET)
+    needs: detect
+    if: needs.detect.outputs.has_backend == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      AUDIT_LOG_DIR: /tmp/smartcookbook-audit/backend
+      AUDIT_RESULTS_FILE: /tmp/smartcookbook-audit/backend-results.tsv
 
     steps:
       - name: Checkout repository
@@ -29,49 +80,65 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Restore dependencies
-        run: dotnet restore CourseProject2_SmartCookbook.slnx
+      - name: Run backend checks
+        run: bash scripts/ci/backend.sh
 
-      - name: Build solution (Release)
-        run: dotnet build CourseProject2_SmartCookbook.slnx --configuration Release --no-restore
-
-      - name: Check C# formatting
-        run: dotnet format CourseProject2_SmartCookbook.slnx --verify-no-changes --no-restore
-
-      - name: Detect test projects
-        id: detect-tests
-        shell: bash
+      - name: Write job summary
+        if: always()
         run: |
-          set -euo pipefail
-          has_tests=false
-          while IFS= read -r -d '' project; do
-            if grep -qiE 'Microsoft\.NET\.Test\.SDK|<IsTestProject>[[:space:]]*true' "$project"; then
-              echo "Найден тестовый проект: $project"
-              has_tests=true
-            fi
-          done < <(find . -name '*.csproj' -not -path '*/bin/*' -not -path '*/obj/*' -print0)
-          echo "has_tests=$has_tests" >> "$GITHUB_OUTPUT"
-
-      - name: Run tests
-        if: steps.detect-tests.outputs.has_tests == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          while IFS= read -r -d '' project; do
-            if grep -qiE 'Microsoft\.NET\.Test\.SDK|<IsTestProject>[[:space:]]*true' "$project"; then
-              echo "Запуск тестов: $project"
-              dotnet test "$project" --configuration Release --verbosity normal
-            fi
-          done < <(find . -name '*.csproj' -not -path '*/bin/*' -not -path '*/obj/*' -print0)
-
-      - name: Report skipped tests
-        if: steps.detect-tests.outputs.has_tests != 'true'
-        shell: bash
-        run: |
-          echo "::notice title=Тесты пропущены::Тестовые проекты не найдены, этап dotnet test не выполнялся."
           {
-            echo "### Тесты не запускались"
-            echo ""
-            echo "В репозитории не найдено тестовых проектов (ссылка на \`Microsoft.NET.Test.Sdk\` или \`<IsTestProject>true</IsTestProject>\`)."
-            echo "После добавления тестового проекта CI автоматически начнёт запускать его."
+            echo '### Backend: restore, сборка Release, форматирование и тесты'
+            echo ''
+            . scripts/ci/lib.sh
+            render_markdown "$AUDIT_RESULTS_FILE"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backend check logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-check-logs
+          path: /tmp/smartcookbook-audit/backend
+          if-no-files-found: ignore
+          retention-days: 14
+
+  frontend:
+    name: Build and test (Frontend)
+    needs: detect
+    if: needs.detect.outputs.has_frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AUDIT_LOG_DIR: /tmp/smartcookbook-audit/frontend
+      AUDIT_RESULTS_FILE: /tmp/smartcookbook-audit/frontend-results.tsv
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ needs.detect.outputs.node_version }}
+
+      - name: Run frontend checks
+        run: bash scripts/ci/frontend.sh
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo '### Frontend: установка зависимостей, lint, typecheck, тесты и сборка Vite'
+            echo ''
+            . scripts/ci/lib.sh
+            render_markdown "$AUDIT_RESULTS_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload frontend check logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-check-logs
+          path: /tmp/smartcookbook-audit/frontend
+          if-no-files-found: ignore
+          retention-days: 14
