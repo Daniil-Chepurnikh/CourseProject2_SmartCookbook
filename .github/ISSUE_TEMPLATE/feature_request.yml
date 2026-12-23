@@ -1,0 +1,57 @@
+name: Feature Request
+description: Предложить новую возможность или улучшение
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область проекта
+      description: Выберите основную область, к которой относится предложение.
+      options:
+        - Backend
+        - Frontend
+        - Database
+        - CI / Automation
+        - Tests
+        - Documentation
+        - Security
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Описание предложения
+      description: Что предлагается добавить или изменить?
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Проблема, которую оно решает
+      description: Какую задачу пользователя или разработчика решит это изменение?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+      description: Опишите желаемое поведение или возможный способ реализации.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии готовности
+      description: Перечислите условия, при которых предложение можно считать реализованным.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
