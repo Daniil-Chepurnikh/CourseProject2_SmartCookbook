@@ -1,0 +1,80 @@
+# Автоматическая разметка Pull Request по изменённым файлам.
+# Метка documentation уже существует в репозитории как стандартная метка GitHub.
+# Метки backend, frontend, database, tests, ci, dependencies и security
+# создаются и обновляются workflow sync-labels.yml из .github/labels.json.
+
+backend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'Back-end/**'
+          - '**/*.cs'
+          - '**/*.csproj'
+          - '**/*.props'
+          - '**/*.targets'
+          - '*.slnx'
+
+# Паттерны для будущего фронтенда: каталоги и типовые файлы ещё не созданы.
+frontend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'Front-end/**'
+          - 'frontend/**'
+          - 'client/**'
+          - '**/*.tsx'
+          - '**/*.jsx'
+          - '**/*.vue'
+          - '**/*.svelte'
+          - '**/*.css'
+          - '**/*.scss'
+
+database:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.sql'
+          - '**/Migrations/**'
+          - '**/migrations/**'
+          - '**/*Migration*.cs'
+          - '**/*DbContext*.cs'
+
+tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/Tests/**'
+          - '**/tests/**'
+          - '**/*Tests*/**'
+          - '**/*.Tests.csproj'
+          - '**/*Tests.csproj'
+          - '**/*.test.*'
+          - '**/*.spec.*'
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.md'
+          - 'docs/**'
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.csproj'
+          - '**/*.props'
+          - '**/*.targets'
+          - '**/packages.lock.json'
+          - '**/*.lock'
+          - '**/package.json'
+          - '**/package-lock.json'
+          - '**/yarn.lock'
+          - '**/pnpm-lock.yaml'
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'SECURITY.md'
+          - '.github/dependabot.yml'
+          - '.github/workflows/codeql.yml'
+          - '.github/workflows/dependency-review.yml'

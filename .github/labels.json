@@ -1,0 +1,47 @@
+[
+  {
+    "name": "backend",
+    "color": "1D76DB",
+    "description": "Изменения в серверной части приложения (Back-end, C#)"
+  },
+  {
+    "name": "frontend",
+    "color": "5319E7",
+    "description": "Изменения в клиентской части приложения (будущий фронтенд)"
+  },
+  {
+    "name": "database",
+    "color": "006B75",
+    "description": "Изменения схемы БД, SQL, миграций и DbContext"
+  },
+  {
+    "name": "tests",
+    "color": "D4C5F9",
+    "description": "Тесты и тестовая инфраструктура"
+  },
+  {
+    "name": "ci",
+    "color": "C5DEF5",
+    "description": "CI/CD, GitHub Actions и автоматизация репозитория"
+  },
+  {
+    "name": "dependencies",
+    "color": "0052CC",
+    "description": "Обновления зависимостей и lock-файлов"
+  },
+  {
+    "name": "security",
+    "color": "B60205",
+    "description": "Безопасность и конфигурация защитных механизмов"
+  },
+  {
+    "name": "task",
+    "color": "FEF2C0",
+    "description": "Задача разработки или инфраструктуры"
+  },
+  {
+    "name": "needs-triage",
+    "color": "E99695",
+    "description": "Задаче требуется уточнение области или ручная сортировка"
+  }
+]

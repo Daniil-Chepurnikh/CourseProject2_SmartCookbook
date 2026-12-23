@@ -1,0 +1,99 @@
+name: Issue Labeler
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue-labeler-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  sync-labels:
+    name: Ensure labels exist
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/sync-labels.yml
+
+  label-issue:
+    name: Apply label from Area field
+    needs: sync-labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Apply area label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = context.issue.number;
+            const body = context.payload.issue.body || '';
+
+            const areaToLabel = {
+              'Backend': 'backend',
+              'Frontend': 'frontend',
+              'Database': 'database',
+              'CI / Automation': 'ci',
+              'Tests': 'tests',
+              'Documentation': 'documentation',
+              'Security': 'security',
+              'Multiple / Unknown': 'needs-triage'
+            };
+
+            const heading = body.match(/^###[ \t]+Область проекта[ \t]*$/m);
+            if (!heading) {
+              core.info('Поле "Область проекта" не найдено в тексте Issue — метка области не добавляется.');
+              return;
+            }
+
+            const afterHeading = body.slice(heading.index + heading[0].length);
+            const selectedLine = afterHeading
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .find((line) => line.length > 0);
+
+            if (!selectedLine) {
+              core.warning('Поле "Область проекта" пустое — метка области не добавляется.');
+              return;
+            }
+
+            const normalized = selectedLine.replace(/\s+/g, ' ');
+            const label = areaToLabel[normalized];
+
+            if (!label) {
+              core.warning(`Неизвестное значение области "${normalized}" — метка области не добавляется.`);
+              return;
+            }
+
+            const { data: currentIssue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: issueNumber
+            });
+            const currentLabels = currentIssue.labels.map((item) =>
+              typeof item === 'string' ? item : item.name
+            );
+
+            if (currentLabels.some((name) => name.toLowerCase() === label.toLowerCase())) {
+              core.info(`Метка "${label}" уже установлена на Issue #${issueNumber}.`);
+              return;
+            }
+
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: [label]
+            });
+            core.info(`К Issue #${issueNumber} добавлена метка "${label}" (область: ${normalized}).`);
