@@ -47,7 +47,9 @@ if [ -n "${FAIL_DOTNET:-}" ] && [[ "$*" == *"$FAIL_DOTNET"* ]]; then
   exit 1
 fi
 if [[ "$*" == *"package --vulnerable"* ]]; then
-  if [ -n "${VULNERABLE_DOTNET:-}" ] && [[ "$*" == *"$VULNERABLE_DOTNET"* ]]; then
+  if [ "${FAKE_DOTNET_UNKNOWN_VULNERABLE:-0}" = "1" ]; then
+    echo 'unexpected scan output with no known summary'
+  elif [ -n "${VULNERABLE_DOTNET:-}" ] && [[ "$*" == *"$VULNERABLE_DOTNET"* ]]; then
     echo 'The given project `App` has the following vulnerable packages'
   else
     echo 'The given project `App` has no vulnerable packages given the current sources.'
@@ -80,14 +82,24 @@ EOF
 cat >"$FAKEBIN/yarn" <<'EOF'
 #!/usr/bin/env bash
 printf 'yarn|%s|%s\n' "$(pwd)" "$*" >>"${FAKE_LOG:-/dev/null}"
+marker="${FAKE_LOG:-/dev/null}.yarn-installed"
 if [ "${1:-}" = "--version" ]; then
+  if [ "${FAKE_YARN_UNAVAILABLE_AFTER_INSTALL:-0}" = "1" ] && [ -f "$marker" ]; then
+    echo "fake yarn is unavailable after install" >&2
+    exit 1
+  fi
   echo "${FAKE_YARN_VERSION:-1.22.22}"
   exit 0
 fi
-if [ "${1:-}" = "install" ] && [ -n "${FAIL_INSTALL_ROOT:-}" ] &&
-  [ "$(basename -- "$(pwd)")" = "$FAIL_INSTALL_ROOT" ]; then
-  echo "fake yarn install failure" >&2
-  exit 1
+if [ "${1:-}" = "install" ]; then
+  if [ -n "${FAIL_INSTALL_ROOT:-}" ] &&
+    [ "$(basename -- "$(pwd)")" = "$FAIL_INSTALL_ROOT" ]; then
+    echo "fake yarn install failure" >&2
+    exit 1
+  fi
+  if [ "${FAKE_YARN_UNAVAILABLE_AFTER_INSTALL:-0}" = "1" ]; then
+    : >"$marker"
+  fi
 fi
 case "${1:-}" in
   audit | npm)
@@ -197,6 +209,15 @@ assert_not_contains() {
   fi
 }
 
+assert_text_contains() {
+  local label=$1 needle=$2 text=$3
+  if ! printf '%s\n' "$text" | grep -qF -- "$needle"; then
+    echo "  FAIL: $label does not contain: $needle" >&2
+    printf '%s\n' "$text" | sed -n '1,80p' | sed 's/^/    /' >&2
+    return 1
+  fi
+}
+
 assert_result() {
   local file=$1 section=$2 check=$3 status=$4
   if ! awk -F'\t' -v s="$section" -v c="$check" -v st="$status" \
@@ -229,6 +250,7 @@ new_audit_case() {
   : >"$FAKE_LOG"
   unset AUDIT_LOG_DIR AUDIT_RESULTS_FILE AUDIT_REVISION AUDIT_BRANCH
   unset FAIL_DOTNET VULNERABLE_DOTNET FAIL_INSTALL_ROOT FAIL_AUDIT_ROOT
+  unset FAKE_DOTNET_UNKNOWN_VULNERABLE FAKE_YARN_UNAVAILABLE_AFTER_INSTALL
   unset FAKE_YARN_VERSION FAKE_NPM_VERSION FAKE_PNPM_VERSION FAKE_DOTNET_VERSION
   unset FAKE_COREPACK_ENABLED FAKE_COREPACK_YARN_VERSION FAKE_COREPACK_PNPM_VERSION
   export PATH="$FAKEBIN:$ORIGINAL_PATH"
@@ -381,6 +403,74 @@ test_audit_nuget_multi_target_restore_status() {
   assert_no_result_check "$RESULTS_FILE" "Backend" "NuGet vulnerabilities" || return 1
   assert_contains "first solution scan" "list First.sln package --vulnerable" "$FAKE_LOG" || return 1
   assert_not_contains "second solution scan skipped" "list Second.sln package --vulnerable" "$FAKE_LOG" || return 1
+}
+
+test_audit_vulnerability_scan_failures() {
+  new_audit_case nuget_scan_error
+  write_csproj "src/App.csproj"
+  export FAIL_DOTNET="package --vulnerable"
+  run_audit --report "$CASE_ROOT/report.md"
+  assert_eq "nuget scan error audit exit" "1" "$AUDIT_RC" || return 1
+  assert_result "$RESULTS_FILE" "Backend" "restore" "Passed" || return 1
+  assert_result "$RESULTS_FILE" "Backend" "NuGet vulnerabilities" "Not Verified" || return 1
+  [ -s "$CASE_ROOT/report.md" ] || {
+    echo "  FAIL: audit report was not written after a failed scan" >&2
+    return 1
+  }
+  assert_contains "nuget scan error report status" \
+    "| Backend | NuGet vulnerabilities | Not Verified | scan failed with exit=1," \
+    "$CASE_ROOT/report.md" || return 1
+  assert_not_contains "nuget scan error is not marked Failed" \
+    "| Backend | NuGet vulnerabilities | Failed |" "$CASE_ROOT/report.md" || return 1
+  assert_not_contains "nuget scan error is not presented as found vulnerabilities" \
+    "vulnerable packages found" "$CASE_ROOT/report.md" || return 1
+
+  new_audit_case nuget_unknown_output
+  write_csproj "src/App.csproj"
+  export FAKE_DOTNET_UNKNOWN_VULNERABLE="1"
+  run_audit --report "$CASE_ROOT/report.md"
+  assert_eq "nuget unknown output audit exit" "1" "$AUDIT_RC" || return 1
+  assert_result "$RESULTS_FILE" "Backend" "NuGet vulnerabilities" "Not Verified" || return 1
+  assert_contains "nuget unknown output report status" \
+    "| Backend | NuGet vulnerabilities | Not Verified | unrecognised output," \
+    "$CASE_ROOT/report.md" || return 1
+  assert_not_contains "nuget unknown output is not marked Failed" \
+    "| Backend | NuGet vulnerabilities | Failed |" "$CASE_ROOT/report.md" || return 1
+
+  new_audit_case successful_scan
+  write_csproj "src/App.csproj"
+  run_audit --report "$CASE_ROOT/report.md"
+  assert_eq "ordinary successful audit exit" "0" "$AUDIT_RC" || return 1
+  assert_result "$RESULTS_FILE" "Backend" "NuGet vulnerabilities" "Passed" || return 1
+  assert_contains "successful audit report status" \
+    "| Backend | NuGet vulnerabilities | Passed | no vulnerable packages found," \
+    "$CASE_ROOT/report.md" || return 1
+}
+
+test_audit_yarn_scan_unavailable() {
+  new_audit_case yarn_modern_scan_unavailable
+  printf '{"name":"modern","packageManager":"yarn@4.5.0","scripts":{"build":"echo ok"}}\n' \
+    >"$CASE_REPO/package.json"
+  printf '__metadata:\n  version: 8\n' >"$CASE_REPO/yarn.lock"
+  export FAKE_YARN_VERSION="4.5.0"
+  export FAKE_YARN_UNAVAILABLE_AFTER_INSTALL="1"
+  export FAKE_COREPACK_ENABLED="0"
+  run_audit --report "$CASE_ROOT/report.md"
+  assert_eq "yarn modern scan unavailable audit exit" "1" "$AUDIT_RC" || return 1
+  assert_result "$RESULTS_FILE" "Frontend" "install" "Passed" || return 1
+  assert_result "$RESULTS_FILE" "Frontend" "build" "Passed" || return 1
+  assert_result "$RESULTS_FILE" "Frontend" "yarn audit" "Not Verified" || return 1
+  [ -s "$CASE_ROOT/report.md" ] || {
+    echo "  FAIL: audit report was not written when Yarn became unavailable" >&2
+    return 1
+  }
+  assert_contains "yarn unavailable report status" \
+    "| Frontend | yarn audit | Not Verified | Yarn 4 is unavailable for . |" \
+    "$CASE_ROOT/report.md" || return 1
+  assert_not_contains "yarn unavailable is not marked Failed" \
+    "| Frontend | yarn audit | Failed |" "$CASE_ROOT/report.md" || return 1
+  assert_not_contains "unavailable Yarn scanner was not invoked" \
+    "npm audit --all --recursive" "$FAKE_LOG" || return 1
 }
 
 test_audit_frontend_multi_root_and_workspace_scanning() {
@@ -711,6 +801,36 @@ test_audit_workflow_publish_semantics() {
     "pull_request:" "$workflow" || return 1
   assert_contains "workflow dispatch invokes publisher through env" \
     'bash scripts/publish-audit-report.sh' "$workflow" || return 1
+
+  # Verify step-level behavior for a failed audit that already produced its
+  # report: the report is uploaded unconditionally and the publish job runs
+  # after failure while still depending on the failed audit job.
+  local audit_job publish_job run_step upload_step
+  audit_job=$(awk '/^  audit:/ { flag = 1 } /^  publish:/ { flag = 0 } flag' "$workflow")
+  publish_job=$(awk '/^  publish:/ { flag = 1 } flag' "$workflow")
+  run_step=$(printf '%s\n' "$audit_job" | awk '
+    /- name: Run audit/ { flag = 1; next }
+    flag && /^      - name:/ { exit }
+    flag
+  ')
+  upload_step=$(printf '%s\n' "$audit_job" | awk '
+    /- name: Upload audit artifacts/ { flag = 1; next }
+    flag && /^      - name:/ { exit }
+    flag
+  ')
+
+  assert_text_contains "audit run writes report before exiting" \
+    "--report /tmp/smartcookbook-audit/latest.md" "$run_step" || return 1
+  assert_text_contains "report upload runs after failed audit" \
+    "if: always()" "$upload_step" || return 1
+  assert_text_contains "report upload keeps generated report" \
+    "path: /tmp/smartcookbook-audit" "$upload_step" || return 1
+  assert_text_contains "publish job depends on audit" \
+    "needs: audit" "$publish_job" || return 1
+  assert_text_contains "publish downloads generated report" \
+    "actions/download-artifact@" "$publish_job" || return 1
+  assert_text_contains "publish passes generated report to publisher" \
+    "/tmp/smartcookbook-audit/latest.md" "$publish_job" || return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -733,6 +853,8 @@ run_test test_audit_workflow_publish_semantics
 run_test test_audit_work_dir_validation
 run_test test_audit_nuget_project_only_and_vulnerable
 run_test test_audit_nuget_multi_target_restore_status
+run_test test_audit_vulnerability_scan_failures
+run_test test_audit_yarn_scan_unavailable
 run_test test_audit_frontend_multi_root_and_workspace_scanning
 run_test test_audit_yarn_modern_and_pnpm_scans
 run_test test_audit_report_deterministic_and_cli

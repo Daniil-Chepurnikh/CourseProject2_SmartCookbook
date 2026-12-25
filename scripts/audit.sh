@@ -15,7 +15,8 @@
 #
 # Exit code:
 #   0  every required check passed or was not configured
-#   1  at least one required check failed or the work directory is unsafe
+#   1  at least one required check failed or could not be verified, or the
+#      work directory is unsafe
 #   2  the script itself was invoked incorrectly
 
 set -uo pipefail
@@ -43,7 +44,9 @@ Environment:
   AUDIT_BRANCH     branch to record in the report (default: git branch)
 
 Checks are grouped into Backend and Frontend. A check that the repository is
-not set up for is reported as "Not Configured", never as "Passed".
+not set up for is reported as "Not Configured", never as "Passed". A required
+check that could not be completed is reported as "Not Verified" and makes the
+audit exit non-zero, without pretending that vulnerabilities were found.
 EOF
 }
 
@@ -285,6 +288,15 @@ check_succeeded() {
     "$AUDIT_RESULTS_FILE"
 }
 
+# True when a required check failed or could not be verified. `Not Verified`
+# stays a distinct status in the report, but it must not allow the audit to
+# finish successfully because a mandatory scan did not actually run.
+audit_has_blocking_results() {
+  [ -f "$AUDIT_RESULTS_FILE" ] || return 1
+  awk -F'\t' '$3 == "Failed" || $3 == "Not Verified" { found = 1 } END { exit !found }' \
+    "$AUDIT_RESULTS_FILE"
+}
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -425,12 +437,14 @@ main() {
   echo "Logs:       $AUDIT_LOG_DIR"
   echo
 
+  local backend_rc=0 frontend_rc=0
+
   echo '--- Backend ---'
-  bash "$SCRIPT_DIR/ci/backend.sh"
+  bash "$SCRIPT_DIR/ci/backend.sh" || backend_rc=$?
   echo
 
   echo '--- Frontend ---'
-  bash "$SCRIPT_DIR/ci/frontend.sh"
+  bash "$SCRIPT_DIR/ci/frontend.sh" || frontend_rc=$?
   echo
 
   # Vulnerability scans only make sense for a target whose restore/install
@@ -489,9 +503,10 @@ main() {
     echo "Report written to: $REPORT_FILE"
   fi
 
-  if audit_has_failures; then
+  if [ "$backend_rc" -ne 0 ] || [ "$frontend_rc" -ne 0 ] ||
+    audit_has_blocking_results; then
     echo
-    echo "Audit finished with failures. See $AUDIT_LOG_DIR for details."
+    echo "Audit finished with failures or unverified required checks. See $AUDIT_LOG_DIR for details."
     return 1
   fi
 
