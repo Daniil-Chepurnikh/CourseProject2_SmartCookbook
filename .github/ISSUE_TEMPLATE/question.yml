@@ -1,0 +1,46 @@
+name: Question
+description: Задать вопрос по проекту или его инфраструктуре
+title: "[Question]: "
+labels:
+  - question
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область проекта
+      description: Выберите область, к которой относится вопрос.
+      options:
+        - Backend
+        - Frontend
+        - Database
+        - CI / Automation
+        - Tests
+        - Documentation
+        - Security
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Суть вопроса
+      description: Сформулируйте вопрос максимально конкретно.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Контекст
+      description: Опишите ситуацию, в которой возник вопрос, и что уже известно.
+    validations:
+      required: true
+
+  - type: textarea
+    id: attempts
+    attributes:
+      label: Что уже было предпринято
+      description: Перечислите попытки решения и полученные результаты, если они есть.
+    validations:
+      required: true

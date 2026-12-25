@@ -1,0 +1,57 @@
+name: Documentation
+description: Предложить создание или обновление документации
+title: "[Docs]: "
+labels:
+  - documentation
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область проекта
+      description: Выберите основную область, к которой относится документация.
+      options:
+        - Backend
+        - Frontend
+        - Database
+        - CI / Automation
+        - Tests
+        - Documentation
+        - Security
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: target
+    attributes:
+      label: Что требуется документировать
+      description: Опишите тему, поведение или процесс, которые нужно описать.
+    validations:
+      required: true
+
+  - type: textarea
+    id: audience
+    attributes:
+      label: Для кого документация
+      description: Укажите целевую аудиторию (например, новые участники, разработчики Back-end или пользователи).
+    validations:
+      required: true
+
+  - type: textarea
+    id: materials
+    attributes:
+      label: Какие материалы нужно обновить
+      description: Перечислите существующие файлы, разделы или укажите, какие новые материалы стоит создать.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии готовности
+      description: Опишите, когда документацию можно считать готовой.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true

@@ -1,0 +1,69 @@
+name: Task
+description: Поставить задачу по разработке или развитию инфраструктуры
+title: "[Task]: "
+labels:
+  - task
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область проекта
+      description: Выберите основную область задачи.
+      options:
+        - Backend
+        - Frontend
+        - Database
+        - CI / Automation
+        - Tests
+        - Documentation
+        - Security
+        - Multiple / Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание задачи
+      description: Опишите, что и зачем нужно сделать.
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Цель
+      description: Сформулируйте ожидаемый результат задачи.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actions
+    attributes:
+      label: Необходимые действия
+      description: Перечислите основные шаги для выполнения задачи.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии готовности
+      description: Укажите, по каким признакам задача будет считаться выполненной.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Зависимости и ограничения
+      description: Укажите связанные задачи, технические ограничения или риски, если они есть.
+    validations:
+      required: false

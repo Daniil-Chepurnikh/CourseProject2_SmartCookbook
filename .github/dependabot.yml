@@ -1,0 +1,20 @@
+version: 2
+
+updates:
+  # NuGet-зависимости Back-end
+  - package-ecosystem: nuget
+    directory: /Back-end
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+
+  # Версии GitHub Actions, закреплённые в workflow
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
