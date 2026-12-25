@@ -671,6 +671,18 @@ run_test test_node_version_detection
 run_test test_detect_empty_repository
 run_test test_detect_sanitizes_metadata_and_never_evaluates_paths
 
+# Audit-system tests live in their own file because they build full fixture
+# repositories and exercise git/gh publication flows.
+if [ -f "$TESTS_DIR/audit-tests.sh" ]; then
+  if bash "$TESTS_DIR/audit-tests.sh"; then
+    echo "ok - audit-script-tests"
+    PASSED=$((PASSED + 1))
+  else
+    echo "not ok - audit-script-tests" >&2
+    FAILED=$((FAILED + 1))
+  fi
+fi
+
 echo
 echo "Passed: $PASSED, Failed: $FAILED"
 if [ "$FAILED" -ne 0 ]; then
