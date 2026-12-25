@@ -10,10 +10,11 @@
 set -uo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=./lib.sh
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
-audit_init
+audit_init || exit 1
 
 # --- Backend ---------------------------------------------------------------
 
@@ -41,28 +42,57 @@ if [ "${#roots[@]}" -gt 0 ]; then
   has_frontend=true
 fi
 
-node_version="$AUDIT_DEFAULT_NODE_VERSION"
+node_version=""
 package_manager=""
 for root in "${roots[@]}"; do
-  if detected=$(frontend_node_version "$root"); then
-    node_version=$detected
+  if [ -z "$node_version" ]; then
+    if detected=$(frontend_node_version "$root"); then
+      node_version=$detected
+    fi
+  fi
+
+  pm=$(frontend_package_manager "$root" || true)
+  [ -n "$pm" ] || pm="ambiguous"
+  if [ "${#roots[@]}" -gt 1 ]; then
+    entry="$root: $pm"
+  else
+    entry=$pm
   fi
   if [ -z "$package_manager" ]; then
-    package_manager=$(frontend_package_manager "$root")
+    package_manager=$entry
+  else
+    package_manager="$package_manager; $entry"
   fi
 done
+if [ -z "$node_version" ]; then
+  node_version=$AUDIT_DEFAULT_NODE_VERSION
+fi
+if ! [[ $node_version =~ ^[0-9]+$ ]]; then
+  node_version=$AUDIT_DEFAULT_NODE_VERSION
+fi
 
 # --- Output ----------------------------------------------------------------
 
 emit() {
-  printf '%s=%s\n' "$1" "$2"
+  local key=$1 value
+  case $key in
+    '' | *[!a-z0-9_]*)
+      echo "error: invalid output key: $key" >&2
+      return 1
+      ;;
+  esac
+  # Flatten CR/LF so a crafted path can never inject extra output lines into
+  # $GITHUB_OUTPUT.
+  value=$(printf '%s' "$2" | tr '\r\n' '  ')
+  printf '%s=%s\n' "$key" "$value"
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    printf '%s=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"
+    printf '%s=%s\n' "$key" "$value" >>"$GITHUB_OUTPUT"
   fi
 }
 
 emit has_backend "$has_backend"
 emit backend_solutions "$solutions"
+emit backend_projects "$projects"
 emit backend_test_projects "$tests"
 emit has_frontend "$has_frontend"
 emit frontend_roots "$(join_list "${roots[@]}")"

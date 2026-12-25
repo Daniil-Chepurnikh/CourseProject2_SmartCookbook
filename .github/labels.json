@@ -7,7 +7,7 @@
   {
     "name": "frontend",
     "color": "5319E7",
-    "description": "Изменения в клиентской части приложения (будущий фронтенд)"
+    "description": "Изменения в клиентской части приложения (Frontend, Vite, Contacts)"
   },
   {
     "name": "database",

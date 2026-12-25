@@ -51,7 +51,7 @@ jobs:
               'Multiple / Unknown': 'needs-triage'
             };
 
-            const heading = body.match(/^###[ \t]+Область проекта[ \t]*$/m);
+            const heading = body.match(/^###[ \t]+Область проекта[ \t]*\r?$/m);
             if (!heading) {
               core.info('Поле "Область проекта" не найдено в тексте Issue — метка области не добавляется.');
               return;

@@ -4,7 +4,6 @@ on:
   push:
     branches: [master]
   pull_request:
-    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -15,6 +14,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  shell-tests:
+    name: Shell script regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Run shell regression tests
+        run: bash scripts/ci/tests/run-tests.sh
+
   detect:
     name: Detect technology stacks
     runs-on: ubuntu-latest
@@ -22,6 +40,7 @@ jobs:
     outputs:
       has_backend: ${{ steps.detect.outputs.has_backend }}
       backend_solutions: ${{ steps.detect.outputs.backend_solutions }}
+      backend_projects: ${{ steps.detect.outputs.backend_projects }}
       backend_test_projects: ${{ steps.detect.outputs.backend_test_projects }}
       has_frontend: ${{ steps.detect.outputs.has_frontend }}
       frontend_roots: ${{ steps.detect.outputs.frontend_roots }}
@@ -31,6 +50,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Detect stacks
         id: detect
@@ -38,24 +59,38 @@ jobs:
 
       - name: Report detection results
         if: always()
+        env:
+          HAS_BACKEND: ${{ steps.detect.outputs.has_backend }}
+          BACKEND_SOLUTIONS: ${{ steps.detect.outputs.backend_solutions }}
+          BACKEND_PROJECTS: ${{ steps.detect.outputs.backend_projects }}
+          BACKEND_TEST_PROJECTS: ${{ steps.detect.outputs.backend_test_projects }}
+          HAS_FRONTEND: ${{ steps.detect.outputs.has_frontend }}
+          FRONTEND_ROOTS: ${{ steps.detect.outputs.frontend_roots }}
+          FRONTEND_PACKAGE_MANAGER: ${{ steps.detect.outputs.frontend_package_manager }}
+          NODE_VERSION: ${{ steps.detect.outputs.node_version }}
         run: |
           {
             echo '### Обнаруженные технологические стеки'
             echo ''
             echo '| Направление | Состояние | Детали |'
             echo '| --- | --- | --- |'
-            if [ '${{ steps.detect.outputs.has_backend }}' = 'true' ]; then
-              echo "| Backend (C# / .NET) | Обнаружен | Решения: \`${{ steps.detect.outputs.backend_solutions }}\` |"
-              if [ -n '${{ steps.detect.outputs.backend_test_projects }}' ]; then
-                echo "| Backend-тесты | Обнаружены | \`${{ steps.detect.outputs.backend_test_projects }}\` |"
+            if [ "$HAS_BACKEND" = 'true' ]; then
+              if [ -n "$BACKEND_SOLUTIONS" ]; then
+                printf '| Backend (C# / .NET) | Обнаружен | Решения: `%s` |\n' "$BACKEND_SOLUTIONS"
+              else
+                printf '| Backend (C# / .NET) | Обнаружен | Проекты: `%s` |\n' "$BACKEND_PROJECTS"
+              fi
+              if [ -n "$BACKEND_TEST_PROJECTS" ]; then
+                printf '| Backend-тесты | Обнаружены | `%s` |\n' "$BACKEND_TEST_PROJECTS"
               else
                 echo '| Backend-тесты | Not Configured | Тестовые проекты .NET не найдены, `dotnet test` не выполняется |'
               fi
             else
               echo '| Backend (C# / .NET) | Not Configured | Решения и проекты .NET не найдены |'
             fi
-            if [ '${{ steps.detect.outputs.has_frontend }}' = 'true' ]; then
-              echo "| Frontend (HTML / SCSS / TypeScript / Vite) | Обнаружен | Корни пакетов: \`${{ steps.detect.outputs.frontend_roots }}\`, менеджер: \`${{ steps.detect.outputs.frontend_package_manager }}\`, Node.js: \`${{ steps.detect.outputs.node_version }}\` |"
+            if [ "$HAS_FRONTEND" = 'true' ]; then
+              printf '| Frontend (HTML / SCSS / TypeScript / Vite) | Обнаружен | Корни пакетов: `%s`, менеджер: `%s`, Node.js: `%s` |\n' \
+                "$FRONTEND_ROOTS" "$FRONTEND_PACKAGE_MANAGER" "$NODE_VERSION"
             else
               echo '| Frontend (HTML / SCSS / TypeScript / Vite) | Not Configured | `package.json` не найден: lint, typecheck, тесты и сборка Vite пока не выполняются |'
             fi
@@ -74,6 +109,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -89,8 +126,12 @@ jobs:
           {
             echo '### Backend: restore, сборка Release, форматирование и тесты'
             echo ''
-            . scripts/ci/lib.sh
-            render_markdown "$AUDIT_RESULTS_FILE"
+            if [ -f scripts/ci/lib.sh ]; then
+              . scripts/ci/lib.sh
+              render_markdown "$AUDIT_RESULTS_FILE"
+            else
+              echo '_Скрипты проверки недоступны._'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload backend check logs
@@ -115,6 +156,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -130,8 +173,12 @@ jobs:
           {
             echo '### Frontend: установка зависимостей, lint, typecheck, тесты и сборка Vite'
             echo ''
-            . scripts/ci/lib.sh
-            render_markdown "$AUDIT_RESULTS_FILE"
+            if [ -f scripts/ci/lib.sh ]; then
+              . scripts/ci/lib.sh
+              render_markdown "$AUDIT_RESULTS_FILE"
+            else
+              echo '_Скрипты проверки недоступны._'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload frontend check logs
