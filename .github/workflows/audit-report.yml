@@ -9,20 +9,37 @@ on:
     paths:
       # Backend
       - 'Back-end/**'
-      - '**/*.cs'
-      - '**/*.csproj'
+      - '*.sln'
+      - '**/*.sln'
       - '*.slnx'
+      - '**/*.slnx'
+      - '**/*.csproj'
+      - '**/*.cs'
       - 'global.json'
+      - '**/global.json'
       - '**/Directory.Build.props'
+      - '**/Directory.Build.targets'
       - '**/Directory.Packages.props'
+      - '**/NuGet.config'
+      - '**/packages.lock.json'
       # Frontend
       - '**/package.json'
       - '**/package-lock.json'
+      - '**/npm-shrinkwrap.json'
       - '**/yarn.lock'
       - '**/pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '**/pnpm-workspace.yaml'
+      - '.yarnrc.yml'
+      - '**/.yarnrc.yml'
+      - '.nvmrc'
+      - '**/.nvmrc'
+      - '.node-version'
+      - '**/.node-version'
       - '**/tsconfig*.json'
       - '**/vite.config.*'
       - '**/*.html'
+      - '**/*.htm'
       - '**/*.scss'
       - '**/*.sass'
       - '**/*.css'
@@ -30,6 +47,10 @@ on:
       - '**/*.tsx'
       - '**/*.js'
       - '**/*.jsx'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.vue'
+      - '**/*.svelte'
       # Audit tooling and CI configuration
       - 'scripts/**'
       - '.github/workflows/audit-report.yml'
@@ -56,6 +77,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Detect stacks
         id: detect
@@ -74,18 +97,26 @@ jobs:
           node-version: ${{ steps.detect.outputs.node_version }}
 
       - name: Run audit
+        env:
+          AUDIT_REVISION: ${{ github.sha }}
+          AUDIT_BRANCH: ${{ github.ref_name }}
         run: bash scripts/audit.sh --report /tmp/smartcookbook-audit/latest.md
 
       - name: Write step summary
         if: always()
+        env:
+          REPORT_REVISION: ${{ github.sha }}
+          REPORT_BRANCH: ${{ github.ref_name }}
+          REPORT_EVENT: ${{ github.event_name }}
+          REPORT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           {
             echo '### Автоматический технический аудит'
             echo ''
-            echo "- Ревизия: \`${{ github.sha }}\`"
-            echo "- Ветка: \`${{ github.ref_name }}\`"
-            echo "- Событие: \`${{ github.event_name }}\`"
-            echo "- Запуск Actions: [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            printf -- '- Ревизия: `%s`\n' "$REPORT_REVISION"
+            printf -- '- Ветка: `%s`\n' "$REPORT_BRANCH"
+            printf -- '- Событие: `%s`\n' "$REPORT_EVENT"
+            printf -- '- Запуск Actions: [#%s](%s)\n' "$GITHUB_RUN_ID" "$REPORT_RUN_URL"
             echo ''
             if [ -f /tmp/smartcookbook-audit/latest.md ]; then
               cat /tmp/smartcookbook-audit/latest.md
@@ -106,14 +137,20 @@ jobs:
   publish:
     name: Publish machine report
     needs: audit
-    # Publishing is limited to the default branch, so a pull request from a
-    # fork or a feature branch can never trigger a write-enabled run.
+    # Publish the report even when the audit found failures, so a failing
+    # check does not leave the published report stale. The audit job itself
+    # remains failed, therefore the workflow run retains the failure result.
+    # Publishing is still limited to the default branch, so a pull request
+    # from a fork or a feature branch can never trigger a write-enabled run.
     if: >-
+      always() &&
       github.event_name != 'pull_request' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (needs.audit.result == 'success' || needs.audit.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       pull-requests: write
 
@@ -132,7 +169,8 @@ jobs:
       - name: Update report and open a pull request
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: >-
           bash scripts/publish-audit-report.sh
           /tmp/smartcookbook-audit/latest.md
-          "${{ github.event.repository.default_branch }}"
+          "$BASE_BRANCH"
