@@ -363,3 +363,6 @@ MigrationBackup/
 FodyWeavers.xsd
 # Local audit artifacts produced by scripts/audit.sh
 .audit/
+
+# Kilo skills
+.kilo/skills/
