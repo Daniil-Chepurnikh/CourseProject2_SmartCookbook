@@ -12,13 +12,14 @@
 set -uo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=./lib.sh
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
 SECTION="Backend"
 
 main() {
-  audit_init
+  audit_init || return 1
 
   if ! command -v dotnet >/dev/null 2>&1; then
     record "$SECTION" ".NET SDK" "Not Verified" "dotnet CLI is not available on this machine"
@@ -31,28 +32,39 @@ main() {
   local targets=() item
   while IFS= read -r item; do
     [ -n "$item" ] && targets+=("$item")
-  done < <(backend_solutions)
+  done < <(backend_targets)
 
   if [ "${#targets[@]}" -eq 0 ]; then
-    while IFS= read -r item; do
-      [ -n "$item" ] && targets+=("$item")
-    done < <(backend_projects)
-    record "$SECTION" "Solution" "Not Configured" "no .sln/.slnx found; building project files directly"
-  else
-    record "$SECTION" "Solution" "Passed" "$(join_list "${targets[@]}")"
-  fi
-
-  if [ "${#targets[@]}" -eq 0 ]; then
+    record "$SECTION" "Solution" "Not Configured" "no .sln/.slnx or .csproj found"
     record "$SECTION" "Build" "Not Configured" "no .sln/.slnx or .csproj found"
     record "$SECTION" "Tests" "Not Configured" "no .NET project found"
     return 0
   fi
 
+  local solutions solution_list="" solution
+  solutions=$(backend_solutions)
+  if [ -n "$solutions" ]; then
+    while IFS= read -r solution; do
+      [ -n "$solution" ] || continue
+      if [ -z "$solution_list" ]; then
+        solution_list=$solution
+      else
+        solution_list="$solution_list $solution"
+      fi
+    done <<<"$solutions"
+    record "$SECTION" "Solution" "Passed" "$solution_list"
+  else
+    record "$SECTION" "Solution" "Not Configured" \
+      "no .sln/.slnx found; building project files directly: $(backend_projects | tr '\n' ' ' | sed -e 's/ *$//')"
+  fi
+
+  local target suffix
   for target in "${targets[@]}"; do
-    run_check "$SECTION" "restore" "$AUDIT_REPO_ROOT" dotnet restore "$target"
-    run_check "$SECTION" "build (Release)" "$AUDIT_REPO_ROOT" \
+    suffix=$(check_label_suffix "${#targets[@]}" "$target")
+    run_check "$SECTION" "restore$suffix" "$AUDIT_REPO_ROOT" dotnet restore "$target"
+    run_check "$SECTION" "build (Release)$suffix" "$AUDIT_REPO_ROOT" \
       dotnet build "$target" --configuration Release --no-restore
-    run_check "$SECTION" "format" "$AUDIT_REPO_ROOT" \
+    run_check "$SECTION" "format$suffix" "$AUDIT_REPO_ROOT" \
       dotnet format "$target" --verify-no-changes --no-restore
   done
 
@@ -64,15 +76,16 @@ main() {
   if [ "${#tests[@]}" -eq 0 ]; then
     record "$SECTION" "Tests" "Not Configured" \
       "no test project found (Microsoft.NET.Test.Sdk or <IsTestProject>true)"
-    return 0
+  else
+    local project
+    for project in "${tests[@]}"; do
+      suffix=$(check_label_suffix "${#tests[@]}" "$project")
+      run_check "$SECTION" "test$suffix" "$AUDIT_REPO_ROOT" \
+        dotnet test "$project" --configuration Release --verbosity normal
+    done
   fi
 
-  for project in "${tests[@]}"; do
-    run_check "$SECTION" "test" "$AUDIT_REPO_ROOT" \
-      dotnet test "$project" --configuration Release --verbosity normal
-  done
-
-  if audit_has_failures; then
+  if audit_run_failed; then
     return 1
   fi
   return 0
