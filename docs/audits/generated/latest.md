@@ -6,28 +6,21 @@
 
 | Параметр | Значение |
 | --- | --- |
-| Ревизия | `533982138468ca0c0c535812706e30b2e25166ce` |
+| Ревизия | `e99fc317c287c7f1f9706d6991f5d880fb00bd79` |
 | Ветка | `docs/audit-system` |
-| Операционная система | MINGW64_NT-10.0-26300 3.4.10-2e2ef940.x86_64 x86_64 |
-| Bash | 5.2.26(1)-release |
-| .NET SDK | 11.0.101 |
-| Node.js | v26.12.0 |
-| npm | 11.20.0 |
-| Yarn | 1.22.22 |
-| pnpm | not installed |
 
 ## Результаты проверок
 
 | Area | Check | Status | Detail |
 | --- | --- | --- | --- |
-| Backend | .NET SDK | Passed | 11.0.101 |
+| Backend | .NET SDK | Passed | dotnet CLI available |
 | Backend | Solution | Passed | CourseProject2_SmartCookbook.slnx |
-| Backend | restore | Passed | log: restore.log |
-| Backend | build (Release) | Passed | log: build-Release.log |
-| Backend | format | Passed | log: format.log |
+| Backend | restore | Passed | log: Backend-restore.log |
+| Backend | build (Release) | Passed | log: Backend-build-Release.log |
+| Backend | format | Passed | log: Backend-format.log |
 | Backend | Tests | Not Configured | no test project found (Microsoft.NET.Test.Sdk or <IsTestProject>true) |
 | Frontend | Project detection | Not Configured | no package.json found outside generated directories; frontend checks are not applicable yet |
-| Backend | NuGet vulnerabilities | Passed | no vulnerable packages found |
+| Backend | NuGet vulnerabilities | Passed | no vulnerable packages found, log: nuget-vulnerabilities-CourseProject2-SmartCookbook-slnx.log |
 | Frontend | dependency audit | Not Configured | no package.json found |
 
 ## Пропущенные и непроверенные проверки
