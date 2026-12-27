@@ -34,27 +34,35 @@ coverage_slug() {
   printf '%s\n' "$slug"
 }
 
-# Validates and prepares a clean coverage output directory. Only the known
-# output paths inside it are removed, so an accidentally unsafe override can
-# never make the script delete unrelated files.
+# Validates and prepares a clean coverage output directory. The directory
+# itself must pass prepare_safe_output_dir(), the known output paths must not
+# be symbolic links, and only those known output paths are removed. Unrelated
+# files in the directory are never deleted, and stale reports from a previous
+# run cannot be mistaken for the current run's results.
 coverage_prepare() {
   local requested=${AUDIT_COVERAGE_DIR:-$AUDIT_LOG_DIR/coverage}
-  case $requested in
-    '' | '/' | '.' | '..')
-      return 1
-      ;;
-  esac
+  local resolved sub
 
-  mkdir -p -- "$requested" || return 1
-  local resolved
-  resolved=$(cd -- "$requested" && pwd) || return 1
-  case $resolved in
-    '/' | "$AUDIT_REPO_ROOT" | '')
-      return 1
-      ;;
-  esac
+  resolved=$(prepare_safe_output_dir "$requested" "AUDIT_COVERAGE_DIR") || return 1
 
-  rm -rf -- "$resolved/TestResults" "$resolved/report" "$resolved/coverage-summary.md" || return 1
+  for sub in TestResults report; do
+    if [ -L "$resolved/$sub" ]; then
+      echo "error: refusing to clean symbolic link in coverage directory: $resolved/$sub" >&2
+      return 1
+    fi
+    if [ -e "$resolved/$sub" ] && [ ! -d "$resolved/$sub" ]; then
+      echo "error: coverage output path is not a directory: $resolved/$sub" >&2
+      return 1
+    fi
+  done
+  if [ -L "$resolved/coverage-summary.md" ] ||
+    { [ -e "$resolved/coverage-summary.md" ] && [ ! -f "$resolved/coverage-summary.md" ]; }; then
+    echo "error: refusing to replace unsafe coverage summary path: $resolved/coverage-summary.md" >&2
+    return 1
+  fi
+
+  rm -rf -- "$resolved/TestResults" "$resolved/report" || return 1
+  rm -f -- "$resolved/coverage-summary.md" || return 1
   mkdir -p -- "$resolved/TestResults" || return 1
   AUDIT_COVERAGE_DIR=$resolved
   export AUDIT_COVERAGE_DIR
