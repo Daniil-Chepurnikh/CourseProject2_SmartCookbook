@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches:
+      - master
+      - 'ci/**'
   pull_request:
   workflow_dispatch:
 
@@ -105,6 +107,7 @@ jobs:
     env:
       AUDIT_LOG_DIR: /tmp/smartcookbook-audit/backend
       AUDIT_RESULTS_FILE: /tmp/smartcookbook-audit/backend-results.tsv
+      AUDIT_COVERAGE_DIR: /tmp/smartcookbook-audit/backend-coverage
 
     steps:
       - name: Checkout repository
@@ -129,6 +132,8 @@ jobs:
             if [ -f scripts/ci/lib.sh ]; then
               . scripts/ci/lib.sh
               render_markdown "$AUDIT_RESULTS_FILE"
+              echo ''
+              render_coverage_summary "$AUDIT_RESULTS_FILE" "$AUDIT_COVERAGE_DIR"
             else
               echo '_Скрипты проверки недоступны._'
             fi
@@ -140,6 +145,15 @@ jobs:
         with:
           name: backend-check-logs
           path: /tmp/smartcookbook-audit/backend
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload backend coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-coverage
+          path: /tmp/smartcookbook-audit/backend-coverage
           if-no-files-found: ignore
           retention-days: 14
 
@@ -189,3 +203,25 @@ jobs:
           path: /tmp/smartcookbook-audit/frontend
           if-no-files-found: ignore
           retention-days: 14
+
+  sql-lint:
+    name: sql-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install SQLFluff
+        run: python -m pip install --disable-pip-version-check -r requirements-sqlfluff.txt
+
+      - name: Lint SQL
+        run: bash scripts/ci/sql-lint.sh

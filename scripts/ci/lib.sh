@@ -758,3 +758,53 @@ frontend_pnpm_runner() {
   fi
   return 1
 }
+
+# ---------------------------------------------------------------------------
+# Backend coverage
+# ---------------------------------------------------------------------------
+
+# Renders the backend coverage summary for GitHub Actions. When the backend
+# script produced a report, its machine-generated Markdown summary is reused.
+# Otherwise the recorded Coverage row explains why coverage is unavailable.
+render_coverage_summary() {
+  local results=${1:-${AUDIT_RESULTS_FILE:-}}
+  local coverage=${2:-${AUDIT_COVERAGE_DIR:-}}
+  local row="" status="" detail=""
+
+  if [ -n "$coverage" ] && [ -f "$coverage/coverage-summary.md" ]; then
+    cat -- "$coverage/coverage-summary.md"
+    return 0
+  fi
+
+  if [ -n "$results" ] && [ -f "$results" ]; then
+    row=$(awk -F'\t' '
+      $1 == "Backend" && $2 == "Coverage" { last = $3 "\t" $4 }
+      END { if (last != "") print last }
+    ' "$results")
+  fi
+  if [ -n "$row" ]; then
+    status=${row%%$'\t'*}
+    detail=${row#*$'\t'}
+  fi
+
+  case $status in
+    "Not Configured")
+      echo 'Coverage: Not Configured — .NET test projects not found.'
+      ;;
+    "Failed")
+      echo "Coverage: Failed — ${detail:-coverage report generation failed.}"
+      ;;
+    "Passed")
+      echo "Coverage: Passed — ${detail:-coverage report generated.}"
+      ;;
+    "Not Verified")
+      echo "Coverage: Not Verified — ${detail:-coverage could not be verified.}"
+      ;;
+    "")
+      echo 'Coverage: Not Verified — backend checks did not record coverage.'
+      ;;
+    *)
+      echo "Coverage: $status — ${detail:-no details.}"
+      ;;
+  esac
+}

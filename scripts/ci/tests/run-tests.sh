@@ -47,6 +47,59 @@ if [ -n "${FAIL_DOTNET:-}" ] && [[ "$*" == *"$FAIL_DOTNET"* ]]; then
   echo "fake dotnet failure: $*" >&2
   exit 1
 fi
+if [ "${1:-}" = "test" ] && [ "${FAKE_SKIP_COBERTURA:-0}" != "1" ]; then
+  results_dir=""
+  previous=""
+  for arg in "$@"; do
+    if [ "$previous" = "--results-directory" ]; then
+      results_dir=$arg
+    fi
+    previous=$arg
+  done
+  if [ -n "$results_dir" ]; then
+    mkdir -p "$results_dir/fake-coverage-id"
+    cat >"$results_dir/fake-coverage-id/coverage.cobertura.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.8" branch-rate="0.5" version="1.9" timestamp="1" lines-covered="8" lines-valid="10" branches-covered="2" branches-valid="4">
+  <packages />
+</coverage>
+XML
+  fi
+fi
+if [ "${1:-}" = "tool" ] && [ "${2:-}" = "run" ] && [ "${3:-}" = "reportgenerator" ]; then
+  target_dir=""
+  for arg in "$@"; do
+    case $arg in
+      -targetdir:*) target_dir=${arg#-targetdir:} ;;
+    esac
+  done
+  if [ -n "$target_dir" ]; then
+    mkdir -p "$target_dir"
+    printf '<!doctype html><title>Coverage</title>\n' >"$target_dir/index.html"
+    printf 'fake text summary\n' >"$target_dir/Summary.txt"
+    cat >"$target_dir/Cobertura.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="0.8" branch-rate="0.5" version="1.5" timestamp="1" lines-covered="${FAKE_COVERAGE_LINES_COVERED:-8}" lines-valid="${FAKE_COVERAGE_LINES_VALID:-10}" branches-covered="${FAKE_COVERAGE_BRANCHES_COVERED:-2}" branches-valid="${FAKE_COVERAGE_BRANCHES_VALID:-4}">
+</coverage>
+XML
+  fi
+fi
+exit 0
+EOF
+
+cat >"$FAKEBIN/sqlfluff" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'sqlfluff|%s|argc=%s\n' "$(pwd)" "$#"
+  for arg in "$@"; do
+    printf 'sqlfluff-arg|%s\n' "$arg"
+  done
+} >>"${FAKE_LOG:-/dev/null}"
+if [ -n "${FAIL_SQLFLUFF:-}" ]; then
+  echo "fake sqlfluff failure" >&2
+  exit 1
+fi
+echo "All Finished!"
 exit 0
 EOF
 
@@ -118,7 +171,7 @@ esac
 exit 0
 EOF
 
-chmod +x "$FAKEBIN/dotnet" "$FAKEBIN/npm" "$FAKEBIN/yarn" "$FAKEBIN/pnpm" "$FAKEBIN/corepack"
+chmod +x "$FAKEBIN/dotnet" "$FAKEBIN/sqlfluff" "$FAKEBIN/npm" "$FAKEBIN/yarn" "$FAKEBIN/pnpm" "$FAKEBIN/corepack"
 
 PASSED=0
 FAILED=0
@@ -133,9 +186,12 @@ new_case() {
   export AUDIT_REPO_ROOT="$CASE_DIR"
   export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
   export AUDIT_RESULTS_FILE="$CASE_DIR/.audit/results.tsv"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/coverage"
   export FAKE_LOG="$CASE_DIR/fake.log"
+  export GITHUB_STEP_SUMMARY="$CASE_DIR/github-summary.md"
   : >"$AUDIT_RESULTS_FILE"
   : >"$FAKE_LOG"
+  : >"$GITHUB_STEP_SUMMARY"
   export PATH="$FAKEBIN:$ORIGINAL_PATH"
   export FAKE_YARN_VERSION="1.22.22"
   export FAKE_NPM_VERSION="11.0.0"
@@ -144,7 +200,11 @@ new_case() {
   export FAKE_COREPACK_ENABLED="0"
   export FAKE_COREPACK_YARN_VERSION="4.5.0"
   export FAKE_COREPACK_PNPM_VERSION="9.0.0"
-  unset FAIL_DOTNET FAIL_INSTALL_ROOT GITHUB_OUTPUT
+  export FAKE_COVERAGE_LINES_COVERED="8"
+  export FAKE_COVERAGE_LINES_VALID="10"
+  export FAKE_COVERAGE_BRANCHES_COVERED="2"
+  export FAKE_COVERAGE_BRANCHES_VALID="4"
+  unset FAIL_DOTNET FAIL_INSTALL_ROOT GITHUB_OUTPUT FAIL_SQLFLUFF FAKE_SKIP_COBERTURA
   GITHUB_OUTPUT_FILE="$CASE_DIR/github-output.txt"
   : >"$GITHUB_OUTPUT_FILE"
 }
@@ -174,6 +234,23 @@ run_backend() {
 run_frontend() {
   RUN_RC=0
   bash "$SCRIPTS_DIR/frontend.sh" >"$CASE_DIR/frontend.out" 2>&1 || RUN_RC=$?
+  return 0
+}
+
+run_backend_summary() {
+  RUN_RC=0
+  bash -c '
+    . "$1"
+    render_markdown "$AUDIT_RESULTS_FILE"
+    echo
+    render_coverage_summary "$AUDIT_RESULTS_FILE" "$AUDIT_COVERAGE_DIR"
+  ' _ "$SCRIPTS_DIR/lib.sh" >"$CASE_DIR/summary.out" 2>&1 || RUN_RC=$?
+  return 0
+}
+
+run_sql_lint() {
+  RUN_RC=0
+  bash "$SCRIPTS_DIR/sql-lint.sh" >"$CASE_DIR/sql-lint.out" 2>&1 || RUN_RC=$?
   return 0
 }
 
@@ -228,6 +305,19 @@ assert_log_not_contains() {
   if grep -qF -- "$text" "$FAKE_LOG"; then
     echo "  FAIL: fake command log unexpectedly contains: $text" >&2
     sed -n '1,60p' "$FAKE_LOG" | sed 's/^/    /' >&2
+    return 1
+  fi
+}
+
+assert_file_contains() {
+  local label=$1 file=$2 text=$3
+  if ! grep -qF -- "$text" "$file" 2>/dev/null; then
+    echo "  FAIL: $label does not contain: $text" >&2
+    if [ -f "$file" ]; then
+      sed -n '1,80p' "$file" | sed 's/^/    /' >&2
+    else
+      echo "    (file does not exist: $file)" >&2
+    fi
     return 1
   fi
 }
@@ -309,7 +399,9 @@ test_backend_stale_result_does_not_fail_current_run() {
   assert_result "Backend" "build (Release)" "Passed" || return 1
   assert_result "Backend" "format" "Passed" || return 1
   assert_result "Backend" "Tests" "Not Configured" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
   assert_result "Other" "Old check" "Failed" || return 1
+  assert_log_not_contains "--collect:XPlat Code Coverage" || return 1
 }
 
 test_backend_build_failure_without_tests_exits_nonzero() {
@@ -321,6 +413,7 @@ test_backend_build_failure_without_tests_exits_nonzero() {
   assert_eq "backend exit code" "1" "$RUN_RC" || return 1
   assert_result "Backend" "build (Release)" "Failed" || return 1
   assert_result "Backend" "Tests" "Not Configured" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
 }
 
 test_backend_project_fallback_and_suffixes() {
@@ -339,8 +432,32 @@ test_backend_project_fallback_and_suffixes() {
   assert_result "Backend" "restore (src/App.csproj)" "Passed" || return 1
   assert_result "Backend" "restore (tests/App.Tests.csproj)" "Passed" || return 1
   assert_result "Backend" "test" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Passed" || return 1
   assert_log_contains "restore src/App.csproj" || return 1
-  assert_log_contains "test tests/App.Tests.csproj" || return 1
+  assert_log_contains "test tests/App.Tests.csproj --configuration Release --verbosity normal --collect:XPlat Code Coverage --results-directory" || return 1
+  assert_log_contains "tool restore" || return 1
+  assert_log_contains "tool run reportgenerator -reports:" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR/TestResults/01-tests-App-Tests-csproj/fake-coverage-id/coverage.cobertura.xml" ] || {
+    echo "  FAIL: per-project Cobertura result missing" >&2
+    return 1
+  }
+  [ -f "$AUDIT_COVERAGE_DIR/report/index.html" ] || {
+    echo "  FAIL: generated HTML report missing" >&2
+    return 1
+  }
+  [ -f "$AUDIT_COVERAGE_DIR/report/Cobertura.xml" ] || {
+    echo "  FAIL: merged Cobertura report missing" >&2
+    return 1
+  }
+  [ -f "$AUDIT_COVERAGE_DIR/report/Summary.txt" ] || {
+    echo "  FAIL: Summary.txt missing" >&2
+    return 1
+  }
+  run_backend_summary
+  assert_eq "summary exit code" "0" "$RUN_RC" || return 1
+  assert_file_contains "backend summary" "$CASE_DIR/summary.out" "- **Line coverage:** 80.00% (8/10)" || return 1
+  assert_file_contains "backend summary" "$CASE_DIR/summary.out" "- **Branch coverage:** 50.00% (2/4)" || return 1
+  assert_file_contains "backend summary" "$CASE_DIR/summary.out" "backend-coverage" || return 1
 }
 
 test_backend_detects_sln_slnx_and_both_test_markers() {
@@ -361,6 +478,24 @@ test_backend_detects_sln_slnx_and_both_test_markers() {
   assert_result "Backend" "restore (nested/Modern.slnx)" "Passed" || return 1
   assert_result "Backend" "test (src/App.Tests.csproj)" "Passed" || return 1
   assert_result "Backend" "test (tests/Integration.csproj)" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Passed" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR/TestResults/01-src-App-Tests-csproj/fake-coverage-id/coverage.cobertura.xml" ] || {
+    echo "  FAIL: first project Cobertura result missing" >&2
+    return 1
+  }
+  [ -f "$AUDIT_COVERAGE_DIR/TestResults/02-tests-Integration-csproj/fake-coverage-id/coverage.cobertura.xml" ] || {
+    echo "  FAIL: second project Cobertura result missing" >&2
+    return 1
+  }
+  local reports_arg
+  reports_arg=$(grep -F "tool run reportgenerator -reports:" "$FAKE_LOG" | head -n 1)
+  case $reports_arg in
+    *01-src-App-Tests-csproj*fake-coverage-id/coverage.cobertura.xml*02-tests-Integration-csproj*fake-coverage-id/coverage.cobertura.xml*) ;;
+    *)
+      echo "  FAIL: ReportGenerator did not receive both independent Cobertura reports" >&2
+      return 1
+      ;;
+  esac
 }
 
 test_detect_contacts_compatibility_and_yarn_classic() {
@@ -640,6 +775,146 @@ test_detect_sanitizes_metadata_and_never_evaluates_paths() {
   fi
 }
 
+test_coverage_not_configured_and_summary() {
+  new_case coverage_no_tests
+  write_csproj "src/App.csproj"
+  run_backend
+  assert_eq "backend exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Tests" "Not Configured" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  assert_log_not_contains "--collect:XPlat Code Coverage" || return 1
+  assert_log_not_contains "tool restore" || return 1
+  if [ -e "$AUDIT_COVERAGE_DIR/coverage-summary.md" ] || [ -e "$AUDIT_COVERAGE_DIR/report" ]; then
+    echo "  FAIL: coverage report generated without test projects" >&2
+    return 1
+  fi
+
+  run_backend_summary
+  assert_eq "summary exit code" "0" "$RUN_RC" || return 1
+  assert_file_contains "backend summary" "$CASE_DIR/summary.out" \
+    "Coverage: Not Configured — .NET test projects not found." || return 1
+  assert_file_contains "backend summary" "$CASE_DIR/summary.out" \
+    "| Backend | Coverage | Not Configured |" || return 1
+
+  new_case coverage_no_projects
+  run_backend
+  assert_eq "backend without projects exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Tests" "Not Configured" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  run_backend_summary
+  assert_file_contains "backend summary without projects" "$CASE_DIR/summary.out" \
+    "Coverage: Not Configured — .NET test projects not found." || return 1
+}
+
+test_coverage_failures_are_visible_after_passing_tests() {
+  new_case coverage_no_cobertura
+  write_test_csproj "tests/App.Tests.csproj" "sdk"
+  export FAKE_SKIP_COBERTURA="1"
+  run_backend
+  assert_eq "missing Cobertura exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "test" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_log_contains "test tests/App.Tests.csproj" || return 1
+  assert_log_not_contains "tool restore" || return 1
+  assert_log_not_contains "tool run reportgenerator" || return 1
+  run_backend_summary
+  assert_file_contains "missing Cobertura summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — dotnet test produced no Cobertura XML" || return 1
+
+  new_case coverage_tool_restore_failure
+  write_test_csproj "tests/App.Tests.csproj" "sdk"
+  export FAIL_DOTNET="tool restore"
+  run_backend
+  assert_eq "tool restore failure exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "test" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_log_not_contains "tool run reportgenerator" || return 1
+  assert_file_contains "tool restore log" "$AUDIT_LOG_DIR/Backend-coverage-tool-restore.log" \
+    "fake dotnet failure: tool restore" || return 1
+  run_backend_summary
+  assert_file_contains "tool restore failure summary" "$CASE_DIR/summary.out" \
+    "dotnet tool restore failed for pinned ReportGenerator" || return 1
+
+  new_case coverage_reportgenerator_failure
+  write_test_csproj "tests/App.Tests.csproj" "sdk"
+  export FAIL_DOTNET="tool run reportgenerator"
+  run_backend
+  assert_eq "ReportGenerator failure exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "test" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "report generation log" "$AUDIT_LOG_DIR/Backend-coverage-report.log" \
+    "fake dotnet failure: tool run reportgenerator" || return 1
+  run_backend_summary
+  assert_file_contains "ReportGenerator failure summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — ReportGenerator failed after tests" || return 1
+}
+
+test_sql_lint_skips_without_tracked_sql() {
+  new_case sql_lint_empty
+  git -C "$CASE_DIR" init -q
+  printf 'select 1;\n' >"$CASE_DIR/untracked.sql"
+  run_sql_lint
+  assert_eq "sql-lint exit code without tracked SQL" "0" "$RUN_RC" || return 1
+  assert_file_contains "sql-lint output" "$CASE_DIR/sql-lint.out" \
+    "SQLFluff: no tracked .sql files found; skipping lint." || return 1
+  # shellcheck disable=SC2016
+  assert_file_contains "sql-lint summary" "$GITHUB_STEP_SUMMARY" \
+    'No tracked `.sql` files found — SQLFluff lint was skipped.' || return 1
+  assert_log_not_contains "sqlfluff|" || return 1
+}
+
+test_sql_lint_passes_tracked_paths_safely() {
+  new_case sql_lint_paths
+  git -C "$CASE_DIR" init -q
+  mkdir -p "$CASE_DIR/migrations"
+  printf 'select 1;\n' >"$CASE_DIR/migrations/001 create table.sql"
+  printf 'select 1;\n' >"$CASE_DIR/migrations/weird \$(touch pwned) & [x].sql"
+  printf 'select 1;\n' >"$CASE_DIR/migrations/quote ' and ;.sql"
+  printf 'select 1;\n' >"$CASE_DIR/untracked.sql"
+  # shellcheck disable=SC2016
+  git -C "$CASE_DIR" add -- \
+    'migrations/001 create table.sql' \
+    'migrations/weird $(touch pwned) & [x].sql' \
+    "migrations/quote ' and ;.sql"
+
+  run_sql_lint
+  assert_eq "sql-lint exit code with tracked SQL" "0" "$RUN_RC" || return 1
+  if ! grep -qE '^sqlfluff\|.*\|argc=5$' "$FAKE_LOG"; then
+    echo "  FAIL: SQLFluff did not receive the expected argument list" >&2
+    sed -n '1,80p' "$FAKE_LOG" | sed 's/^/    /' >&2
+    return 1
+  fi
+  assert_log_contains "sqlfluff-arg|lint" || return 1
+  assert_log_contains "sqlfluff-arg|--" || return 1
+  assert_log_contains "sqlfluff-arg|migrations/001 create table.sql" || return 1
+  # shellcheck disable=SC2016
+  assert_log_contains 'sqlfluff-arg|migrations/weird $(touch pwned) & [x].sql' || return 1
+  assert_log_contains "sqlfluff-arg|migrations/quote ' and ;.sql" || return 1
+  assert_log_not_contains "untracked.sql" || return 1
+  if [ -e "$CASE_DIR/pwned" ]; then
+    echo "  FAIL: SQL filename was executed by sql-lint.sh" >&2
+    return 1
+  fi
+  # shellcheck disable=SC2016
+  assert_file_contains "sql-lint summary" "$GITHUB_STEP_SUMMARY" \
+    'SQLFluff lint passed for 3 tracked `.sql` file(s).' || return 1
+}
+
+test_sql_lint_failure_is_reported() {
+  new_case sql_lint_failure
+  git -C "$CASE_DIR" init -q
+  mkdir -p "$CASE_DIR/migrations"
+  printf 'select 1;\n' >"$CASE_DIR/migrations/bad file.sql"
+  git -C "$CASE_DIR" add -- "migrations/bad file.sql"
+  export FAIL_SQLFLUFF="1"
+  run_sql_lint
+  assert_eq "sql-lint failure exit code" "1" "$RUN_RC" || return 1
+  assert_file_contains "sql-lint output" "$CASE_DIR/sql-lint.out" \
+    "SQLFluff lint failed for tracked .sql files (exit=1)." || return 1
+  assert_file_contains "sql-lint summary" "$GITHUB_STEP_SUMMARY" \
+    "SQLFluff lint failed for tracked \`.sql\` files (exit=1)." || return 1
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -670,6 +945,11 @@ run_test test_frontend_yarn_modern_and_corepack
 run_test test_node_version_detection
 run_test test_detect_empty_repository
 run_test test_detect_sanitizes_metadata_and_never_evaluates_paths
+run_test test_coverage_not_configured_and_summary
+run_test test_coverage_failures_are_visible_after_passing_tests
+run_test test_sql_lint_skips_without_tracked_sql
+run_test test_sql_lint_passes_tracked_paths_safely
+run_test test_sql_lint_failure_is_reported
 
 # Audit-system tests live in their own file because they build full fixture
 # repositories and exercise git/gh publication flows.
