@@ -65,9 +65,12 @@ record_scripts_not_verified() {
 
 # Removes stale coverage output of the current project before test:coverage
 # runs, so results left from an earlier run can never be mistaken for fresh
-# coverage. Only the project's own coverage directory is touched.
+# coverage. Only the project's own coverage directory is touched. Tracked Git
+# files and symbolic links are never removed, and an unsafe coverage directory
+# is reported as an error instead of being silently deleted.
 clear_frontend_coverage_output() {
-  local dir=$1/coverage
+  local root=$1
+  local dir=$root/coverage
   if [ -L "$dir" ]; then
     echo "error: refusing to clean symbolic link coverage directory: $dir" >&2
     return 1
@@ -75,6 +78,20 @@ clear_frontend_coverage_output() {
   if [ -e "$dir" ]; then
     if [ ! -d "$dir" ]; then
       echo "error: coverage output path is not a directory: $dir" >&2
+      return 1
+    fi
+    # Never delete files that Git tracks from the coverage directory: they are
+    # user or project files, not generated coverage output.
+    if git -C "$AUDIT_REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+      [ -n "$(git -C "$AUDIT_REPO_ROOT" ls-files -- "$dir" 2>/dev/null)" ]; then
+      echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
+      return 1
+    fi
+    # Only remove a directory that looks like a generated coverage report: it
+    # must contain the HTML report and the machine-readable summary. Anything
+    # else is treated as unknown user content and left untouched.
+    if [ ! -s "$dir/index.html" ] || [ ! -s "$dir/coverage-summary.json" ]; then
+      echo "error: refusing to delete coverage directory without a generated report: $dir" >&2
       return 1
     fi
     rm -rf -- "$dir" || return 1

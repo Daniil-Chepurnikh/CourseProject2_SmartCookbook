@@ -496,14 +496,17 @@ make_dir_symlink() {
   [ -L "$link" ]
 }
 
-# Ownership marker that scripts/ci/lib.sh writes next to a coverage directory.
-OUTPUT_MARKER_SUFFIX=".smartcookbook-ci-output"
+# Ownership marker name that scripts/ci/lib.sh writes inside a coverage directory.
+OUTPUT_MARKER_NAME=".smartcookbook-ci-output"
 
 # Marks a directory as owned by the CI scripts the way an earlier run of them
-# would, so that a test can exercise a pre-existing coverage directory.
+# would, so that a test can exercise a pre-existing coverage directory. The
+# marker is stored inside the directory and its content is the canonical path
+# of the directory.
 mark_output_dir() {
-  printf 'SmartCookbook CI output directory
-' >"$1$OUTPUT_MARKER_SUFFIX" || return 1
+  local dir=$1 real
+  real=$(cd -- "$dir" 2>/dev/null && pwd -P) || return 1
+  printf '%s\n' "$real" >"$dir/$OUTPUT_MARKER_NAME" || return 1
 }
 
 # Fails the test when directory symbolic links cannot be created, so a scenario
@@ -1365,6 +1368,143 @@ test_frontend_coverage_directory_safety() {
   fi
 }
 
+# Tests clear_frontend_coverage_output: missing directory, generated report,
+# tracked Git file, arbitrary user content, symbolic link and partial report
+# are handled safely and user data is never deleted on refusal.
+test_frontend_clear_coverage_output() {
+  # Extract only the clear_frontend_coverage_output definition, without running
+  # frontend.sh main().
+  local func="$TMP_ROOT/frontend-clear-func.sh"
+  sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >"$func"
+  # shellcheck disable=SC1090
+  . "$func"
+
+  new_case frontend_clear_missing
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: missing coverage directory should be accepted" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/coverage" ]; then
+    echo "  FAIL: coverage directory was created for a missing one" >&2
+    return 1
+  fi
+
+  new_case frontend_clear_generated_report
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: generated coverage directory should be cleared" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/coverage" ]; then
+    echo "  FAIL: generated coverage directory was not removed" >&2
+    return 1
+  fi
+
+  new_case frontend_clear_tracked_git_file
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  git -C "$CASE_DIR" config user.email "test@example.com"
+  git -C "$CASE_DIR" config user.name "Test"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  printf 'tracked user file
+' >"$CASE_DIR/coverage/user-tracked.txt"
+  git -C "$CASE_DIR" add coverage/user-tracked.txt >/dev/null 2>&1
+  git -C "$CASE_DIR" commit -q -m "track user file" >/dev/null 2>&1
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage directory with a tracked Git file should be refused" >&2
+    return 1
+  fi
+  if [ ! -f "$CASE_DIR/coverage/user-tracked.txt" ]; then
+    echo "  FAIL: tracked Git file was deleted" >&2
+    return 1
+  fi
+  if [ ! -f "$CASE_DIR/coverage/index.html" ]; then
+    echo "  FAIL: coverage directory was partially deleted" >&2
+    return 1
+  fi
+
+  new_case frontend_clear_user_content
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf 'user data
+' >"$CASE_DIR/coverage/random-file.txt"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage directory without a generated report should be refused" >&2
+    return 1
+  fi
+  if [ ! -f "$CASE_DIR/coverage/random-file.txt" ]; then
+    echo "  FAIL: user content was deleted" >&2
+    return 1
+  fi
+
+  new_case frontend_clear_symlink
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/victim"
+  printf 'keep
+' >"$CASE_DIR/victim/keep.txt"
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/coverage" || return 1
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: symbolic link coverage directory should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: symlink target was modified" >&2
+    return 1
+  }
+
+  new_case frontend_clear_partial_report
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: partial coverage directory (no JSON) should be refused" >&2
+    return 1
+  fi
+  if [ ! -f "$CASE_DIR/coverage/index.html" ]; then
+    echo "  FAIL: partial report was deleted" >&2
+    return 1
+  fi
+
+  new_case frontend_clear_repeat
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: first generated coverage clear should succeed" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/coverage" ]; then
+    echo "  FAIL: coverage directory was not removed on first clear" >&2
+    return 1
+  fi
+  # Repeating on a now-missing directory is accepted.
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: repeated clear on missing directory should be accepted" >&2
+    return 1
+  fi
+}
+
 test_frontend_coverage_multi_project_no_overwrite() {
   new_case frontend_cov_multi
   mkdir -p "$CASE_DIR/api" "$CASE_DIR/web"
@@ -1464,7 +1604,7 @@ test_backend_coverage_directory_safety() {
 
   new_case backend_cov_external_dir
   export AUDIT_COVERAGE_DIR="$TMP_ROOT/backend_external_coverage"
-  rm -rf -- "$AUDIT_COVERAGE_DIR" "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX"
+  rm -rf -- "$AUDIT_COVERAGE_DIR" "$AUDIT_COVERAGE_DIR/$OUTPUT_MARKER_NAME"
   mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
   mark_output_dir "$AUDIT_COVERAGE_DIR"
   printf 'keep\n' >"$AUDIT_COVERAGE_DIR/keep.txt"
@@ -1674,6 +1814,84 @@ XML
   fi
 }
 
+# Verifies that prepare_safe_output_dir rejects symbolic links in every path
+# component, not only the final component, before creating anything.
+test_prepare_safe_output_dir_path_symlinks() {
+  local symlink_dir="$TMP_ROOT/symlink-components"
+  rm -rf -- "$symlink_dir"
+  mkdir -p "$symlink_dir/target" "$symlink_dir/real-dir"
+  printf 'keep
+' >"$symlink_dir/target/keep.txt"
+  printf 'keep
+' >"$symlink_dir/real-dir/keep.txt"
+
+  # Helper: run backend with a given coverage dir and assert rejection leaves
+  # the target untouched.
+  expect_reject() {
+    local case_name=$1 requested=$2 reason=$3
+    new_case "symlink_component_$case_name"
+    export AUDIT_COVERAGE_DIR="$requested"
+    run_backend
+    assert_eq "symlink component $case_name exit code" "1" "$RUN_RC" || return 1
+    assert_result "Backend" "Coverage" "Failed" || return 1
+    assert_file_contains "symlink component $case_name reason" "$CASE_DIR/backend.out" "$reason" || return 1
+    [ -f "$symlink_dir/target/keep.txt" ] || {
+      echo "  FAIL: symlink target modified for $case_name" >&2
+      return 1
+    }
+    [ -f "$symlink_dir/real-dir/keep.txt" ] || {
+      echo "  FAIL: real dir modified for $case_name" >&2
+      return 1
+    }
+  }
+
+  # Normal physical path (inside .audit) is accepted.
+  new_case symlink_component_normal
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/normal-coverage"
+  run_backend
+  assert_eq "normal path exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+
+  # Symbolic link in the last component is refused.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-last" || return 1
+  expect_reject last "$symlink_dir/link-last" "must not be a symbolic link"
+
+  # Symbolic link in a parent component is refused before anything is created.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-parent" || return 1
+  expect_reject parent "$symlink_dir/link-parent/coverage" "symbolic link"
+
+  # Symbolic link to an external /tmp-style directory is refused.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-tmp" || return 1
+  expect_reject external "$symlink_dir/link-tmp/coverage" "symbolic link"
+
+  # Symbolic link to a home directory is refused.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-home" || return 1
+  expect_reject homedir "$symlink_dir/link-home/coverage" "symbolic link"
+
+  # Symbolic link to .git is refused.
+  mkdir -p "$symlink_dir/.git-fixture"
+  require_dir_symlink "$symlink_dir/.git-fixture" "$symlink_dir/link-git" || return 1
+  expect_reject gitdir "$symlink_dir/link-git/coverage" "symbolic link"
+
+  # Nested combination: link -> real dir containing another link.
+  mkdir -p "$symlink_dir/nested-real/inner"
+  require_dir_symlink "$symlink_dir/nested-real/inner" "$symlink_dir/nested-link/inner" 2>/dev/null || true
+  mkdir -p "$symlink_dir/nested-link"
+  require_dir_symlink "$symlink_dir/nested-real" "$symlink_dir/nested-link" || return 1
+  expect_reject nested "$symlink_dir/nested-link/inner/coverage" "symbolic link"
+
+  # No leftover directories were created by rejected runs.
+  if [ -e "$symlink_dir/link-last/coverage" ] || \
+     [ -e "$symlink_dir/link-parent/coverage" ] || \
+     [ -e "$symlink_dir/link-tmp/coverage" ] || \
+     [ -e "$symlink_dir/link-home/coverage" ] || \
+     [ -e "$symlink_dir/link-git/coverage" ] || \
+     [ -e "$symlink_dir/nested-link/inner/coverage" ]; then
+    echo "  FAIL: rejected symlink component runs left coverage directories behind" >&2
+    return 1
+  fi
+}
+
 # Verifies that a directory the CI scripts did not create is never cleaned,
 # that an owned directory survives repeated runs, and that every rejected
 # path leaves the directory exactly as it was.
@@ -1683,7 +1901,7 @@ test_coverage_directory_ownership() {
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/owned-coverage"
   run_backend
   assert_eq "created coverage directory exit code" "0" "$RUN_RC" || return 1
-  [ -f "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX" ] || {
+  [ -f "$AUDIT_COVERAGE_DIR/$OUTPUT_MARKER_NAME" ] || {
     echo "  FAIL: ownership marker was not created for a new coverage directory" >&2
     return 1
   }
@@ -1708,7 +1926,7 @@ test_coverage_directory_ownership() {
     echo "  FAIL: stale coverage output survived a repeated run" >&2
     return 1
   fi
-  [ -f "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX" ] || {
+  [ -f "$AUDIT_COVERAGE_DIR/$OUTPUT_MARKER_NAME" ] || {
     echo "  FAIL: ownership marker was lost on a repeated run" >&2
     return 1
   }
@@ -1784,7 +2002,7 @@ test_coverage_directory_ownership() {
   run_backend
   assert_eq "symlink parent coverage exit code" "1" "$RUN_RC" || return 1
   assert_result "Backend" "Coverage" "Failed" || return 1
-  assert_file_contains "symlink parent coverage reason" "$CASE_DIR/backend.out" "inside .git" || return 1
+  assert_file_contains "symlink parent coverage reason" "$CASE_DIR/backend.out" "symbolic link" || return 1
   [ -f "$CASE_DIR/.git/keep.txt" ] || {
     echo "  FAIL: .git file removed through a symbolic link parent" >&2
     return 1
@@ -1800,13 +2018,102 @@ test_coverage_directory_ownership() {
   mkdir -p "$CASE_DIR/.audit/marker-symlink" "$CASE_DIR/victim"
   printf 'keep
 ' >"$CASE_DIR/victim/keep.txt"
-  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/.audit/marker-symlink$OUTPUT_MARKER_SUFFIX" || return 1
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/.audit/marker-symlink/$OUTPUT_MARKER_NAME" || return 1
   run_backend
   assert_eq "marker symlink coverage exit code" "1" "$RUN_RC" || return 1
   assert_result "Backend" "Coverage" "Failed" || return 1
   assert_file_contains "marker symlink coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
   [ -f "$CASE_DIR/victim/keep.txt" ] || {
     echo "  FAIL: marker symlink target was modified" >&2
+    return 1
+  }
+
+  # A marker with arbitrary content cannot prove ownership.
+  new_case ownership_marker_bad_content
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/marker-bad-content"
+  mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim-bad"
+  printf 'keep
+' >"$CASE_DIR/victim-bad/keep.txt"
+  printf 'not a canonical path
+' >"$AUDIT_COVERAGE_DIR/$OUTPUT_MARKER_NAME"
+  run_backend
+  assert_eq "marker bad content coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "marker bad content coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
+  [ -f "$CASE_DIR/victim-bad/keep.txt" ] || {
+    echo "  FAIL: bad-marker directory content was modified" >&2
+    return 1
+  }
+
+  # A marker that is a directory cannot prove ownership.
+  new_case ownership_marker_dir
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/marker-is-dir"
+  mkdir -p "$AUDIT_COVERAGE_DIR/$OUTPUT_MARKER_NAME" "$CASE_DIR/victim-dir"
+  printf 'keep
+' >"$CASE_DIR/victim-dir/keep.txt"
+  run_backend
+  assert_eq "marker dir coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "marker dir coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
+  [ -f "$CASE_DIR/victim-dir/keep.txt" ] || {
+    echo "  FAIL: marker-as-directory content was modified" >&2
+    return 1
+  }
+
+  # A marker with the correct content proves ownership.
+  new_case ownership_marker_good_content
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/marker-good-content"
+  mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim-good"
+  printf 'keep
+' >"$CASE_DIR/victim-good/keep.txt"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
+  run_backend
+  assert_eq "marker good content coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  [ -f "$CASE_DIR/victim-good/keep.txt" ] || {
+    echo "  FAIL: owned directory content was modified" >&2
+    return 1
+  }
+
+  # A stale marker left after the original directory was deleted must not
+  # allow cleaning a new foreign directory created in its place. With the
+  # marker stored inside the directory, deleting the directory removes the
+  # marker, so a replacement foreign directory is never considered owned.
+  new_case ownership_stale_marker
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/stale-marker"
+  mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim-stale"
+  printf 'keep
+' >"$CASE_DIR/victim-stale/keep.txt"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
+  rm -rf -- "$AUDIT_COVERAGE_DIR"
+  mkdir -p "$AUDIT_COVERAGE_DIR/foreign"
+  printf 'foreign
+' >"$AUDIT_COVERAGE_DIR/foreign/keep.txt"
+  run_backend
+  assert_eq "stale marker coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "stale marker coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
+  [ -f "$CASE_DIR/victim-stale/keep.txt" ] || {
+    echo "  FAIL: stale-marker directory content was modified" >&2
+    return 1
+  }
+  if [ ! -e "$AUDIT_COVERAGE_DIR/foreign/keep.txt" ]; then
+    echo "  FAIL: foreign directory created on the stale-marker path was touched" >&2
+    return 1
+  fi
+
+  # A directory recreated at the same place with a fresh valid marker is owned.
+  new_case ownership_recreated_dir
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/recreated-dir"
+  mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim-recreated"
+  printf 'keep
+' >"$CASE_DIR/victim-recreated/keep.txt"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
+  run_backend
+  assert_eq "recreated dir coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  [ -f "$CASE_DIR/victim-recreated/keep.txt" ] || {
+    echo "  FAIL: recreated owned directory content was modified" >&2
     return 1
   }
 }
@@ -1956,8 +2263,10 @@ run_test test_frontend_coverage_not_configured
 run_test test_frontend_coverage_package_managers
 run_test test_frontend_coverage_validation_and_errors
 run_test test_frontend_coverage_directory_safety
+run_test test_frontend_clear_coverage_output
 run_test test_frontend_coverage_multi_project_no_overwrite
 run_test test_backend_coverage_directory_safety
+run_test test_prepare_safe_output_dir_path_symlinks
 run_test test_coverage_directory_ownership
 run_test test_sqlfluff_integration_contract
 

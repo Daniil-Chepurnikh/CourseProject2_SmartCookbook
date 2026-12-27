@@ -763,35 +763,81 @@ frontend_pnpm_runner() {
 # Safe output directories
 # ---------------------------------------------------------------------------
 
-# Marker file stored next to a directory to prove that the directory was
-# created for these CI scripts. Cleaning is only allowed for a directory that
-# carries this marker: an existing directory without it may hold user data and
-# must never be cleaned. The marker is stored outside the directory so that it
-# never ends up inside a generated artifact.
-AUDIT_OUTPUT_MARKER_SUFFIX=".smartcookbook-ci-output"
+# Ownership marker stored inside an output directory to prove that the
+# directory was created for these CI scripts. The marker content is the
+# canonical physical path of the directory, so a marker is bound to a specific
+# directory and cannot be reused for a different path. The marker is kept
+# inside the directory so that it disappears together with the directory: a
+# stale marker outside a deleted directory can never make a new foreign
+# directory look owned. Cleaning is only allowed for a directory that carries
+# a valid marker; an existing directory without it may hold user data and must
+# never be cleaned.
+AUDIT_OUTPUT_MARKER_NAME=".smartcookbook-ci-output"
 
-# Prints the ownership marker path of a directory.
+# Prints the ownership marker path inside a directory.
 audit_output_marker() {
-  printf '%s%s\n' "$1" "$AUDIT_OUTPUT_MARKER_SUFFIX"
+  printf '%s/%s\n' "$1" "$AUDIT_OUTPUT_MARKER_NAME"
 }
 
 # True when $1 is a directory these scripts created themselves.
+# The directory is owned only when it contains a regular (non-symlink, not a
+# directory) marker file whose content equals the canonical path of the
+# directory. An arbitrary file with the right name is not enough.
 audit_dir_is_owned() {
-  local marker
-  marker=$(audit_output_marker "$1")
-  [ -f "$marker" ] && [ ! -L "$marker" ]
-}
-
-# Creates the ownership marker for $1. Refuses to overwrite anything that is
-# not a marker written by an earlier run of these scripts.
-audit_mark_output_dir() {
-  local marker
-  marker=$(audit_output_marker "$1")
-  if [ -L "$marker" ] || { [ -e "$marker" ] && [ ! -f "$marker" ]; }; then
-    echo "error: cannot use unsafe output directory marker: $marker" >&2
+  local dir=$1 marker content real
+  marker=$(audit_output_marker "$dir")
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  content=$(cat -- "$marker" 2>/dev/null) || return 1
+  content=${content%$'\n'}
+  if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
     return 1
   fi
-  printf 'SmartCookbook CI output directory\n' >"$marker" || return 1
+  [ "$content" = "$real" ]
+}
+
+# Creates the ownership marker for $1 (a canonical directory path). Refuses to
+# overwrite an existing marker whose content does not match $1, so a marker of
+# unknown origin is never silently replaced. When the marker already matches,
+# the call is idempotent and repeated runs keep working.
+audit_mark_output_dir() {
+  local dir=$1 marker content
+  marker=$(audit_output_marker "$dir")
+  if [ -e "$marker" ]; then
+    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+      echo "error: cannot use unsafe output directory marker: $marker" >&2
+      return 1
+    fi
+    content=$(cat -- "$marker" 2>/dev/null) || return 1
+    content=${content%$'\n'}
+    if [ "$content" != "$dir" ]; then
+      echo "error: output directory marker exists for a different directory: $marker" >&2
+      return 1
+    fi
+    return 0
+  fi
+  printf '%s\n' "$dir" >"$marker" || return 1
+}
+
+# Prints the first path component of $1 that is a symbolic link, if any. Only
+# components that already exist on disk are checked, so a path we are about to
+# create through an existing symlink component is refused before any directory
+# is created through the link.
+path_has_symlink_component() {
+  local path=$1 prefix="" part
+  local old_ifs=$IFS
+  IFS='/'
+  # shellcheck disable=SC2086
+  set -- $path
+  IFS=$old_ifs
+  for part do
+    [ -z "$part" ] && continue
+    prefix="$prefix/$part"
+    if [ -L "$prefix" ]; then
+      printf '%s\n' "$prefix"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # prepare_safe_output_dir <requested-path> <variable-name>
@@ -802,13 +848,19 @@ audit_mark_output_dir() {
 # repository. Inside the repository only .audit and its subdirectories are
 # allowed, so the local scripts/audit.sh workflow keeps working.
 #
-# An already existing directory is additionally required to carry the ownership
-# marker, so a directory that these scripts did not create (a system temporary
-# directory, a folder of the user, a directory of another program) is never
-# cleaned even when its path passes every check above.
+# Before creating anything, every existing path component is checked for
+# symbolic links so that mkdir -p can never create directories through a link
+# and write outside the intended location. The canonical physical path is
+# checked after resolution as well.
+#
+# An already existing directory is additionally required to carry a valid
+# ownership marker whose content matches its canonical path, so a directory
+# that these scripts did not create (a system temporary directory, a folder of
+# the user, a directory of another program) is never cleaned even when its
+# path passes every check above.
 prepare_safe_output_dir() {
   local requested=$1 name=${2:-output directory}
-  local repo_real resolved home_real existed=0 rejected=""
+  local repo_real resolved home_real existed=0 rejected="" symlink_prefix
 
   while [ "${requested%/}" != "$requested" ] && [ "$requested" != "/" ]; do
     requested=${requested%/}
@@ -819,6 +871,10 @@ prepare_safe_output_dir() {
   fi
   if [ -L "$requested" ]; then
     echo "error: $name must not be a symbolic link: $requested" >&2
+    return 1
+  fi
+  if symlink_prefix=$(path_has_symlink_component "$requested"); then
+    echo "error: $name path component is a symbolic link: $symlink_prefix" >&2
     return 1
   fi
   if [ -e "$requested" ]; then
@@ -884,7 +940,7 @@ prepare_safe_output_dir() {
   fi
 
   if [ -z "$rejected" ] && [ "$existed" -eq 1 ] && ! audit_dir_is_owned "$resolved"; then
-    rejected="directory is not owned by the CI scripts (no ${AUDIT_OUTPUT_MARKER_SUFFIX} marker next to it)"
+    rejected="directory is not owned by the CI scripts (no valid ${AUDIT_OUTPUT_MARKER_NAME} marker inside it)"
   fi
 
   if [ -n "$rejected" ]; then

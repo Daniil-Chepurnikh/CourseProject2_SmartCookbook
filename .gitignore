@@ -284,6 +284,9 @@ FakesAssemblies/
 # Node.js Tools for Visual Studio
 .ntvs_analysis.dat
 node_modules/
+# Frontend coverage results (Vitest and similar tools); CI uploads them as
+# artefacts but they must never be committed to the repository.
+coverage/
 
 # Visual Studio 6 build log
 *.plg
