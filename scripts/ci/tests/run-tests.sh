@@ -478,7 +478,8 @@ EOF
 
 # Creates a directory symbolic link (or a Windows directory junction on Git
 # Bash when native symlinks are unavailable). Returns non-zero when the
-# filesystem does not support links, so callers can skip that scenario.
+# filesystem supports neither, which callers must report as a failure: a
+# scenario that could not be exercised is never a passed check.
 make_dir_symlink() {
   local target=$1 link=$2
   ln -s "$target" "$link" 2>/dev/null || true
@@ -493,6 +494,41 @@ make_dir_symlink() {
       >/dev/null 2>&1 || true
   fi
   [ -L "$link" ]
+}
+
+# Ownership marker that scripts/ci/lib.sh writes next to a coverage directory.
+OUTPUT_MARKER_SUFFIX=".smartcookbook-ci-output"
+
+# Marks a directory as owned by the CI scripts the way an earlier run of them
+# would, so that a test can exercise a pre-existing coverage directory.
+mark_output_dir() {
+  printf 'SmartCookbook CI output directory
+' >"$1$OUTPUT_MARKER_SUFFIX" || return 1
+}
+
+# Fails the test when directory symbolic links cannot be created, so a scenario
+# that could not be run is never reported as passed.
+require_dir_symlink() {
+  if make_dir_symlink "$1" "$2"; then
+    return 0
+  fi
+  echo "  FAIL: symbolic links are unavailable on this platform; the scenario cannot be verified" >&2
+  return 1
+}
+
+# Prints the state of the known coverage outputs of a directory, so that a
+# test can prove a rejected path left them exactly as they were.
+coverage_output_state() {
+  local entry
+  for entry in TestResults report coverage-summary.md; do
+    if [ -e "$1/$entry" ]; then
+      printf 'present:%s
+' "$entry"
+    else
+      printf 'absent:%s
+' "$entry"
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -1312,23 +1348,20 @@ test_frontend_coverage_directory_safety() {
   printf '{}\n' >"$CASE_DIR/package-lock.json"
   mkdir -p "$CASE_DIR/victim"
   printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
-  if make_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link"; then
-    export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/link"
-    run_frontend
-    assert_eq "symlink frontend coverage dir exit code" "1" "$RUN_RC" || return 1
-    assert_result "Frontend" "Coverage" "Failed" || return 1
-    assert_file_contains "symlink frontend coverage dir reason" "$CASE_DIR/frontend.out" \
-      "must not be a symbolic link" || return 1
-    [ -f "$CASE_DIR/victim/keep.txt" ] || {
-      echo "  FAIL: symlink target was modified by frontend coverage cleanup" >&2
-      return 1
-    }
-    if [ -e "$CASE_DIR/victim/projects" ] || [ -e "$CASE_DIR/victim/projects/project-01" ]; then
-      echo "  FAIL: coverage report written through a symbolic link" >&2
-      return 1
-    fi
-  else
-    echo "  note: symbolic links are not supported here; skipping frontend symlink scenario" >&2
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link" || return 1
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/link"
+  run_frontend
+  assert_eq "symlink frontend coverage dir exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  assert_file_contains "symlink frontend coverage dir reason" "$CASE_DIR/frontend.out" \
+    "must not be a symbolic link" || return 1
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: symlink target was modified by frontend coverage cleanup" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/victim/projects" ] || [ -e "$CASE_DIR/victim/projects/project-01" ]; then
+    echo "  FAIL: coverage report written through a symbolic link" >&2
+    return 1
   fi
 }
 
@@ -1409,6 +1442,7 @@ test_backend_coverage_directory_safety() {
   new_case backend_cov_keep_unrelated
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
   mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
   printf 'keep\n' >"$AUDIT_COVERAGE_DIR/keep.txt"
   printf 'stale\n' >"$AUDIT_COVERAGE_DIR/report/stale.html"
   printf 'stale\n' >"$AUDIT_COVERAGE_DIR/TestResults/old/old.cobertura.xml"
@@ -1430,8 +1464,9 @@ test_backend_coverage_directory_safety() {
 
   new_case backend_cov_external_dir
   export AUDIT_COVERAGE_DIR="$TMP_ROOT/backend_external_coverage"
-  rm -rf -- "$AUDIT_COVERAGE_DIR"
+  rm -rf -- "$AUDIT_COVERAGE_DIR" "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX"
   mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
   printf 'keep\n' >"$AUDIT_COVERAGE_DIR/keep.txt"
   printf 'stale\n' >"$AUDIT_COVERAGE_DIR/report/stale.html"
   printf 'stale\n' >"$AUDIT_COVERAGE_DIR/TestResults/old/old.cobertura.xml"
@@ -1455,6 +1490,7 @@ test_backend_coverage_directory_safety() {
   write_test_csproj "tests/App.Tests.csproj" "sdk"
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
   mkdir -p "$AUDIT_COVERAGE_DIR/TestResults/old" "$AUDIT_COVERAGE_DIR/report"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
   cat >"$AUDIT_COVERAGE_DIR/TestResults/old/coverage.cobertura.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <coverage line-rate="1" branch-rate="1" version="1.9" timestamp="0" lines-covered="10" lines-valid="10" branches-covered="4" branches-valid="4">
@@ -1571,46 +1607,42 @@ XML
   new_case backend_cov_symlink
   mkdir -p "$CASE_DIR/victim"
   printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
-  if make_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link"; then
-    export AUDIT_COVERAGE_DIR="$CASE_DIR/link"
-    run_backend
-    assert_eq "symlink coverage directory exit code" "1" "$RUN_RC" || return 1
-    assert_result "Backend" "Coverage" "Failed" || return 1
-    assert_file_contains "symlink coverage directory reason" "$CASE_DIR/backend.out" \
-      "must not be a symbolic link" || return 1
-    [ -f "$CASE_DIR/victim/keep.txt" ] || {
-      echo "  FAIL: symlink target was modified by backend coverage cleanup" >&2
-      return 1
-    }
-    if [ -e "$CASE_DIR/victim/TestResults" ] || [ -e "$CASE_DIR/victim/report" ]; then
-      echo "  FAIL: coverage output was prepared through a symbolic link" >&2
-      return 1
-    fi
-  else
-    echo "  note: symbolic links are not supported here; skipping backend symlink scenario" >&2
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link" || return 1
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/link"
+  run_backend
+  assert_eq "symlink coverage directory exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "symlink coverage directory reason" "$CASE_DIR/backend.out" \
+    "must not be a symbolic link" || return 1
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: symlink target was modified by backend coverage cleanup" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/victim/TestResults" ] || [ -e "$CASE_DIR/victim/report" ]; then
+    echo "  FAIL: coverage output was prepared through a symbolic link" >&2
+    return 1
   fi
 
   new_case backend_cov_output_symlink
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
   mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
   printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
-  if make_dir_symlink "$CASE_DIR/victim" "$AUDIT_COVERAGE_DIR/TestResults"; then
-    run_backend
-    assert_eq "symlink coverage output exit code" "1" "$RUN_RC" || return 1
-    assert_result "Backend" "Coverage" "Failed" || return 1
-    assert_file_contains "symlink coverage output reason" "$CASE_DIR/backend.out" \
-      "refusing to clean symbolic link" || return 1
-    [ -f "$CASE_DIR/victim/keep.txt" ] || {
-      echo "  FAIL: symlink output target was modified" >&2
-      return 1
-    }
-  else
-    echo "  note: symbolic links are not supported here; skipping backend output symlink scenario" >&2
-  fi
+  require_dir_symlink "$CASE_DIR/victim" "$AUDIT_COVERAGE_DIR/TestResults" || return 1
+  run_backend
+  assert_eq "symlink coverage output exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "symlink coverage output reason" "$CASE_DIR/backend.out" \
+    "refusing to clean symbolic link" || return 1
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: symlink output target was modified" >&2
+    return 1
+  }
 
   new_case backend_cov_report_file
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
   mkdir -p "$AUDIT_COVERAGE_DIR"
+  mark_output_dir "$AUDIT_COVERAGE_DIR"
   printf 'keep\n' >"$AUDIT_COVERAGE_DIR/report"
   run_backend
   assert_eq "non-directory coverage output exit code" "1" "$RUN_RC" || return 1
@@ -1642,6 +1674,142 @@ XML
   fi
 }
 
+# Verifies that a directory the CI scripts did not create is never cleaned,
+# that an owned directory survives repeated runs, and that every rejected
+# path leaves the directory exactly as it was.
+test_coverage_directory_ownership() {
+  # A directory created by the script itself is accepted and marked.
+  new_case ownership_created
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/owned-coverage"
+  run_backend
+  assert_eq "created coverage directory exit code" "0" "$RUN_RC" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX" ] || {
+    echo "  FAIL: ownership marker was not created for a new coverage directory" >&2
+    return 1
+  }
+  [ -d "$AUDIT_COVERAGE_DIR/TestResults" ] || {
+    echo "  FAIL: coverage results directory was not prepared" >&2
+    return 1
+  }
+
+  # A repeated run keeps working and never reuses stale output.
+  new_case ownership_rerun
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/rerun-coverage"
+  run_backend
+  assert_eq "first coverage run exit code" "0" "$RUN_RC" || return 1
+  mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
+  printf 'stale
+' >"$AUDIT_COVERAGE_DIR/report/stale.html"
+  printf 'stale
+' >"$AUDIT_COVERAGE_DIR/TestResults/old/old.cobertura.xml"
+  run_backend
+  assert_eq "second coverage run exit code" "0" "$RUN_RC" || return 1
+  if [ -e "$AUDIT_COVERAGE_DIR/report" ] || [ -e "$AUDIT_COVERAGE_DIR/TestResults/old" ]; then
+    echo "  FAIL: stale coverage output survived a repeated run" >&2
+    return 1
+  fi
+  [ -f "$AUDIT_COVERAGE_DIR$OUTPUT_MARKER_SUFFIX" ] || {
+    echo "  FAIL: ownership marker was lost on a repeated run" >&2
+    return 1
+  }
+
+  # System temporary directories are shared and must never be cleaned.
+  local system_dir name before after saved_home=${HOME-}
+  for system_dir in /tmp /var/tmp; do
+    if [ ! -d "$system_dir" ]; then
+      echo "  note: $system_dir is absent on this platform; the scenario cannot be verified here" >&2
+      continue
+    fi
+    name=$(printf '%s' "$system_dir" | tr -cs 'A-Za-z0-9' '-' | sed -e 's/^-//; s/-$//')
+    new_case "ownership_system$name"
+    before=$(coverage_output_state "$system_dir")
+    export AUDIT_COVERAGE_DIR="$system_dir"
+    run_backend
+    assert_eq "system coverage directory exit code" "1" "$RUN_RC" || return 1
+    assert_result "Backend" "Coverage" "Failed" || return 1
+    if ! grep -qF -e "not owned by the CI scripts" -e "parent of the repository" "$CASE_DIR/backend.out"; then
+      echo "  FAIL: $system_dir was not rejected as a coverage directory" >&2
+      sed -n '1,40p' "$CASE_DIR/backend.out" >&2
+      return 1
+    fi
+    after=$(coverage_output_state "$system_dir")
+    if [ "$before" != "$after" ]; then
+      echo "  FAIL: $system_dir changed after a rejected coverage directory" >&2
+      printf '    before: %s
+    after: %s
+' "$before" "$after" >&2
+      return 1
+    fi
+  done
+
+  # A folder inside the home directory that the scripts did not create. The
+  # fixture lives outside the repository fixture, so the rejection has to come
+  # from the ownership marker and not from the repository guards.
+  new_case ownership_home_folder
+  local home_fixture="$TMP_ROOT/ownership-home-fixture"
+  rm -rf -- "$home_fixture"
+  mkdir -p "$home_fixture/fake-home/important/report" "$home_fixture/fake-home/important/TestResults"
+  printf 'keep
+' >"$home_fixture/fake-home/important/report/keep.html"
+  printf 'keep
+' >"$home_fixture/fake-home/important/TestResults/keep.xml"
+  export HOME="$home_fixture/fake-home"
+  export AUDIT_COVERAGE_DIR="$HOME/important"
+  run_backend
+  assert_eq "home subfolder coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "home subfolder coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
+  [ -f "$home_fixture/fake-home/important/report/keep.html" ] || {
+    echo "  FAIL: user file removed inside a home subfolder" >&2
+    return 1
+  }
+  [ -f "$home_fixture/fake-home/important/TestResults/keep.xml" ] || {
+    echo "  FAIL: user file removed inside a home subfolder" >&2
+    return 1
+  }
+  if [ -e "$home_fixture/fake-home/important/coverage-summary.md" ]; then
+    echo "  FAIL: coverage summary created inside a home subfolder" >&2
+    return 1
+  fi
+  HOME="$saved_home"
+  export HOME
+
+  # A symbolic link in a parent component must not bypass the .git guard.
+  new_case ownership_symlink_parent
+  mkdir -p "$CASE_DIR/.git" "$CASE_DIR/links"
+  printf 'keep
+' >"$CASE_DIR/.git/keep.txt"
+  require_dir_symlink "$CASE_DIR/.git" "$CASE_DIR/links/git-link" || return 1
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/links/git-link/coverage"
+  run_backend
+  assert_eq "symlink parent coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "symlink parent coverage reason" "$CASE_DIR/backend.out" "inside .git" || return 1
+  [ -f "$CASE_DIR/.git/keep.txt" ] || {
+    echo "  FAIL: .git file removed through a symbolic link parent" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/.git/coverage" ]; then
+    echo "  FAIL: coverage directory created inside .git through a symbolic link" >&2
+    return 1
+  fi
+
+  # A marker that is not a plain file cannot prove ownership.
+  new_case ownership_marker_symlink
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/marker-symlink"
+  mkdir -p "$CASE_DIR/.audit/marker-symlink" "$CASE_DIR/victim"
+  printf 'keep
+' >"$CASE_DIR/victim/keep.txt"
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/.audit/marker-symlink$OUTPUT_MARKER_SUFFIX" || return 1
+  run_backend
+  assert_eq "marker symlink coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "marker symlink coverage reason" "$CASE_DIR/backend.out" "not owned by the CI scripts" || return 1
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: marker symlink target was modified" >&2
+    return 1
+  }
+}
 test_sqlfluff_integration_contract() {
   local case_dir="$TMP_ROOT/sqlfluff_integration"
   local bin="$TMP_ROOT/sqlfluff_integration_bin"
@@ -1790,6 +1958,7 @@ run_test test_frontend_coverage_validation_and_errors
 run_test test_frontend_coverage_directory_safety
 run_test test_frontend_coverage_multi_project_no_overwrite
 run_test test_backend_coverage_directory_safety
+run_test test_coverage_directory_ownership
 run_test test_sqlfluff_integration_contract
 
 # Audit-system tests live in their own file because they build full fixture

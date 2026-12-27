@@ -763,6 +763,37 @@ frontend_pnpm_runner() {
 # Safe output directories
 # ---------------------------------------------------------------------------
 
+# Marker file stored next to a directory to prove that the directory was
+# created for these CI scripts. Cleaning is only allowed for a directory that
+# carries this marker: an existing directory without it may hold user data and
+# must never be cleaned. The marker is stored outside the directory so that it
+# never ends up inside a generated artifact.
+AUDIT_OUTPUT_MARKER_SUFFIX=".smartcookbook-ci-output"
+
+# Prints the ownership marker path of a directory.
+audit_output_marker() {
+  printf '%s%s\n' "$1" "$AUDIT_OUTPUT_MARKER_SUFFIX"
+}
+
+# True when $1 is a directory these scripts created themselves.
+audit_dir_is_owned() {
+  local marker
+  marker=$(audit_output_marker "$1")
+  [ -f "$marker" ] && [ ! -L "$marker" ]
+}
+
+# Creates the ownership marker for $1. Refuses to overwrite anything that is
+# not a marker written by an earlier run of these scripts.
+audit_mark_output_dir() {
+  local marker
+  marker=$(audit_output_marker "$1")
+  if [ -L "$marker" ] || { [ -e "$marker" ] && [ ! -f "$marker" ]; }; then
+    echo "error: cannot use unsafe output directory marker: $marker" >&2
+    return 1
+  fi
+  printf 'SmartCookbook CI output directory\n' >"$marker" || return 1
+}
+
 # prepare_safe_output_dir <requested-path> <variable-name>
 # Validates that a directory used for generated coverage output is safe to
 # clean and prints its canonical path. Refuses empty paths, symbolic links,
@@ -770,6 +801,11 @@ frontend_pnpm_runner() {
 # inside .git, the home directory, and arbitrary directories inside the
 # repository. Inside the repository only .audit and its subdirectories are
 # allowed, so the local scripts/audit.sh workflow keeps working.
+#
+# An already existing directory is additionally required to carry the ownership
+# marker, so a directory that these scripts did not create (a system temporary
+# directory, a folder of the user, a directory of another program) is never
+# cleaned even when its path passes every check above.
 prepare_safe_output_dir() {
   local requested=$1 name=${2:-output directory}
   local repo_real resolved home_real existed=0 rejected=""
@@ -847,8 +883,19 @@ prepare_safe_output_dir() {
     esac
   fi
 
+  if [ -z "$rejected" ] && [ "$existed" -eq 1 ] && ! audit_dir_is_owned "$resolved"; then
+    rejected="directory is not owned by the CI scripts (no ${AUDIT_OUTPUT_MARKER_SUFFIX} marker next to it)"
+  fi
+
   if [ -n "$rejected" ]; then
     echo "error: refusing to use $name ($rejected): $resolved" >&2
+    if [ "$existed" -eq 0 ]; then
+      rmdir -- "$requested" 2>/dev/null || true
+    fi
+    return 1
+  fi
+
+  if ! audit_mark_output_dir "$resolved"; then
     if [ "$existed" -eq 0 ]; then
       rmdir -- "$requested" 2>/dev/null || true
     fi
