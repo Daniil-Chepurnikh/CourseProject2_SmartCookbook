@@ -36,6 +36,67 @@ cleanup() {
 }
 trap cleanup EXIT
 
+cat >"$FAKEBIN/fake-coverage.sh" <<'EOF'
+#!/usr/bin/env bash
+# Shared helper for fake package managers: simulates a test:coverage run.
+fake_handle_test_coverage() {
+  case "$*" in
+    *"run test:coverage"*) ;;
+    *) return 0 ;;
+  esac
+  if [ -n "${FAIL_TEST_COVERAGE_ROOT:-}" ] &&
+    [ "$(basename -- "$(pwd)")" = "$FAIL_TEST_COVERAGE_ROOT" ]; then
+    echo "fake test:coverage failure" >&2
+    return 1
+  fi
+  if [ -f ./.fake-coverage.env ]; then
+    # shellcheck disable=SC1091
+    . ./.fake-coverage.env
+  fi
+  if [ "${FAKE_SKIP_COVERAGE_DIR:-0}" = "1" ]; then
+    return 0
+  fi
+  mkdir -p coverage
+  if [ "${FAKE_SKIP_COVERAGE_HTML:-0}" != "1" ]; then
+    printf '<!doctype html><html><body>coverage</body></html>\n' >coverage/index.html
+  fi
+  if [ "${FAKE_SKIP_EXTRA_HTML:-0}" != "1" ]; then
+    mkdir -p coverage/src
+    printf '<!doctype html><html><body>file report</body></html>\n' >coverage/src/foo.html
+  fi
+  if [ "${FAKE_SKIP_COVERAGE_JSON:-0}" != "1" ]; then
+    if [ "${FAKE_BAD_COVERAGE_JSON:-0}" = "1" ]; then
+      printf '{not valid json\n' >coverage/coverage-summary.json
+    elif [ "${FAKE_OMIT_COVERAGE_BRANCHES:-0}" = "1" ]; then
+      cat >coverage/coverage-summary.json <<JSON
+{
+  "total": {
+    "lines": {"total": ${FAKE_COVERAGE_LINES_TOTAL:-10}, "covered": ${FAKE_COVERAGE_LINES_COVERED:-8}, "skipped": 0, "pct": ${FAKE_COVERAGE_LINES_PCT:-80}},
+    "statements": {"total": ${FAKE_COVERAGE_LINES_TOTAL:-10}, "covered": ${FAKE_COVERAGE_LINES_COVERED:-8}, "skipped": 0, "pct": ${FAKE_COVERAGE_LINES_PCT:-80}},
+    "functions": {"total": 2, "covered": 2, "skipped": 0, "pct": 100}
+  }
+}
+JSON
+    else
+      cat >coverage/coverage-summary.json <<JSON
+{
+  "total": {
+    "lines": {"total": ${FAKE_COVERAGE_LINES_TOTAL:-10}, "covered": ${FAKE_COVERAGE_LINES_COVERED:-8}, "skipped": 0, "pct": ${FAKE_COVERAGE_LINES_PCT:-80}},
+    "statements": {"total": ${FAKE_COVERAGE_LINES_TOTAL:-10}, "covered": ${FAKE_COVERAGE_LINES_COVERED:-8}, "skipped": 0, "pct": ${FAKE_COVERAGE_LINES_PCT:-80}},
+    "functions": {"total": 2, "covered": 2, "skipped": 0, "pct": 100},
+    "branches": {"total": ${FAKE_COVERAGE_BRANCHES_TOTAL:-4}, "covered": ${FAKE_COVERAGE_BRANCHES_COVERED:-2}, "skipped": 0, "pct": ${FAKE_COVERAGE_BRANCHES_PCT:-50}}
+  }
+}
+JSON
+    fi
+  fi
+  if [ "${FAKE_SKIP_LCOV:-0}" != "1" ]; then
+    printf 'TN:\nSF:src/math.js\nLF:10\nLH:8\nend_of_record\n' >coverage/lcov.info
+  fi
+  return 0
+}
+EOF
+
 cat >"$FAKEBIN/dotnet" <<'EOF'
 #!/usr/bin/env bash
 printf 'dotnet|%s|%s\n' "$(pwd)" "$*" >>"${FAKE_LOG:-/dev/null}"
@@ -116,7 +177,10 @@ if { [ "${1:-}" = "ci" ] || [ "${1:-}" = "install" ]; } &&
   echo "fake npm install failure" >&2
   exit 1
 fi
-exit 0
+# shellcheck disable=SC1091
+. "$(dirname -- "$0")/fake-coverage.sh"
+fake_handle_test_coverage "$@"
+exit $?
 EOF
 
 cat >"$FAKEBIN/yarn" <<'EOF'
@@ -132,7 +196,10 @@ if [ "${1:-}" = "install" ] &&
   echo "fake yarn install failure" >&2
   exit 1
 fi
-exit 0
+# shellcheck disable=SC1091
+. "$(dirname -- "$0")/fake-coverage.sh"
+fake_handle_test_coverage "$@"
+exit $?
 EOF
 
 cat >"$FAKEBIN/pnpm" <<'EOF'
@@ -148,7 +215,10 @@ if [ "${1:-}" = "install" ] &&
   echo "fake pnpm install failure" >&2
   exit 1
 fi
-exit 0
+# shellcheck disable=SC1091
+. "$(dirname -- "$0")/fake-coverage.sh"
+fake_handle_test_coverage "$@"
+exit $?
 EOF
 
 cat >"$FAKEBIN/corepack" <<'EOF'
@@ -166,6 +236,15 @@ case "${1:-}:${2:-}" in
   pnpm:--version)
     echo "${FAKE_COREPACK_PNPM_VERSION:-9.0.0}"
     exit 0
+    ;;
+esac
+case "${1:-}:${2:-}:${3:-}" in
+  yarn:run:test:coverage | pnpm:run:test:coverage)
+    shift
+    # shellcheck disable=SC1091
+    . "$(dirname -- "$0")/fake-coverage.sh"
+    fake_handle_test_coverage "$@"
+    exit $?
     ;;
 esac
 exit 0
@@ -187,6 +266,7 @@ new_case() {
   export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
   export AUDIT_RESULTS_FILE="$CASE_DIR/.audit/results.tsv"
   export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/coverage"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage"
   export FAKE_LOG="$CASE_DIR/fake.log"
   export GITHUB_STEP_SUMMARY="$CASE_DIR/github-summary.md"
   : >"$AUDIT_RESULTS_FILE"
@@ -204,7 +284,14 @@ new_case() {
   export FAKE_COVERAGE_LINES_VALID="10"
   export FAKE_COVERAGE_BRANCHES_COVERED="2"
   export FAKE_COVERAGE_BRANCHES_VALID="4"
+  export FAKE_COVERAGE_LINES_TOTAL="10"
+  export FAKE_COVERAGE_LINES_PCT="80"
+  export FAKE_COVERAGE_BRANCHES_TOTAL="4"
+  export FAKE_COVERAGE_BRANCHES_PCT="50"
   unset FAIL_DOTNET FAIL_INSTALL_ROOT GITHUB_OUTPUT FAIL_SQLFLUFF FAKE_SKIP_COBERTURA
+  unset FAIL_TEST_COVERAGE_ROOT FAKE_SKIP_COVERAGE_DIR FAKE_SKIP_COVERAGE_HTML
+  unset FAKE_SKIP_COVERAGE_JSON FAKE_BAD_COVERAGE_JSON FAKE_OMIT_COVERAGE_BRANCHES
+  unset FAKE_SKIP_EXTRA_HTML FAKE_SKIP_LCOV
   GITHUB_OUTPUT_FILE="$CASE_DIR/github-output.txt"
   : >"$GITHUB_OUTPUT_FILE"
 }
@@ -244,6 +331,17 @@ run_backend_summary() {
     render_markdown "$AUDIT_RESULTS_FILE"
     echo
     render_coverage_summary "$AUDIT_RESULTS_FILE" "$AUDIT_COVERAGE_DIR"
+  ' _ "$SCRIPTS_DIR/lib.sh" >"$CASE_DIR/summary.out" 2>&1 || RUN_RC=$?
+  return 0
+}
+
+run_frontend_summary() {
+  RUN_RC=0
+  bash -c '
+    . "$1"
+    render_markdown "$AUDIT_RESULTS_FILE"
+    echo
+    render_frontend_coverage_summary "$AUDIT_RESULTS_FILE"
   ' _ "$SCRIPTS_DIR/lib.sh" >"$CASE_DIR/summary.out" 2>&1 || RUN_RC=$?
   return 0
 }
@@ -309,6 +407,24 @@ assert_log_not_contains() {
   fi
 }
 
+assert_log_not_matches() {
+  local label=$1 pattern=$2
+  if grep -qE -- "$pattern" "$FAKE_LOG"; then
+    echo "  FAIL: $label (unexpected fake log match: $pattern)" >&2
+    sed -n '1,60p' "$FAKE_LOG" | sed 's/^/    /' >&2
+    return 1
+  fi
+}
+
+assert_file_not_contains() {
+  local label=$1 file=$2 text=$3
+  if grep -qF -- "$text" "$file" 2>/dev/null; then
+    echo "  FAIL: $label unexpectedly contains: $text" >&2
+    sed -n '1,80p' "$file" | sed 's/^/    /' >&2
+    return 1
+  fi
+}
+
 assert_file_contains() {
   local label=$1 file=$2 text=$3
   if ! grep -qF -- "$text" "$file" 2>/dev/null; then
@@ -358,6 +474,25 @@ EOF
 </Project>
 EOF
   fi
+}
+
+# Creates a directory symbolic link (or a Windows directory junction on Git
+# Bash when native symlinks are unavailable). Returns non-zero when the
+# filesystem does not support links, so callers can skip that scenario.
+make_dir_symlink() {
+  local target=$1 link=$2
+  ln -s "$target" "$link" 2>/dev/null || true
+  if [ -L "$link" ]; then
+    return 0
+  fi
+  rm -rf -- "$link" 2>/dev/null || true
+  if command -v powershell.exe >/dev/null 2>&1 &&
+    command -v cygpath >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command \
+      "New-Item -ItemType Junction -Path '$(cygpath -w "$link")' -Target '$(cygpath -w "$target")' | Out-Null" \
+      >/dev/null 2>&1 || true
+  fi
+  [ -L "$link" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -915,6 +1050,705 @@ test_sql_lint_failure_is_reported() {
     "SQLFluff lint failed for tracked \`.sql\` files (exit=1)." || return 1
 }
 
+test_frontend_coverage_not_configured() {
+  new_case frontend_no_projects
+  run_frontend
+  assert_eq "frontend without projects exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "Project detection" "Not Configured" || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR" ]; then
+    echo "  FAIL: coverage directory created without frontend projects" >&2
+    return 1
+  fi
+  run_frontend_summary
+  assert_file_not_contains "summary without frontend projects" \
+    "$CASE_DIR/summary.out" "Frontend coverage" || return 1
+
+  new_case frontend_no_test_scripts
+  printf '{"name":"notests","scripts":{"build":"vite build"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  run_detect
+  assert_eq "detect exit code" "0" "$RUN_RC" || return 1
+  assert_output "has_frontend" "true" || return 1
+  run_frontend
+  assert_eq "frontend without tests exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test" "Not Configured" || return 1
+  assert_result "Frontend" "Coverage" "Not Configured" || return 1
+  assert_log_not_contains "|run test" || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR" ]; then
+    echo "  FAIL: empty coverage directory kept without test:coverage" >&2
+    return 1
+  fi
+  run_frontend_summary
+  assert_file_contains "summary without test:coverage" "$CASE_DIR/summary.out" \
+    "Coverage: Not Configured — package.json does not define test:coverage." || return 1
+
+  new_case frontend_only_test_script
+  printf '{"name":"onlytest","scripts":{"test":"echo ok"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  run_frontend
+  assert_eq "frontend only test script exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Not Configured" || return 1
+  assert_log_contains "|run test" || return 1
+  assert_log_not_matches "test:coverage not run when absent" '\|run test:coverage' || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR" ]; then
+    echo "  FAIL: empty coverage directory kept for a project without test:coverage" >&2
+    return 1
+  fi
+  run_frontend_summary
+  assert_file_contains "summary for test-only project" "$CASE_DIR/summary.out" \
+    "Coverage: Not Configured — package.json does not define test:coverage." || return 1
+}
+
+assert_frontend_coverage_artifact() {
+  local dir="$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01"
+  local label=$1
+  [ -s "$dir/index.html" ] || {
+    echo "  FAIL: $label: HTML coverage report missing: $dir/index.html" >&2
+    return 1
+  }
+  [ -s "$dir/coverage-summary.json" ] || {
+    echo "  FAIL: $label: JSON summary missing: $dir/coverage-summary.json" >&2
+    return 1
+  }
+  [ -s "$dir/src/foo.html" ] || {
+    echo "  FAIL: $label: additional HTML report file missing" >&2
+    return 1
+  }
+  [ -s "$dir/lcov.info" ] || {
+    echo "  FAIL: $label: lcov.info missing" >&2
+    return 1
+  }
+  if [ -e "$AUDIT_REPO_ROOT/coverage" ]; then
+    echo "  FAIL: $label: generated coverage directory was left in the project" >&2
+    return 1
+  fi
+}
+
+test_frontend_coverage_package_managers() {
+  new_case frontend_cov_npm
+  printf '{"name":"npm-app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  run_frontend
+  assert_eq "npm test:coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  assert_log_contains "|run test:coverage" || return 1
+  assert_log_not_matches "npm plain test not run next to test:coverage" '\|run test$' || return 1
+  assert_frontend_coverage_artifact "npm" || return 1
+  assert_file_contains "npm results detail" "$AUDIT_RESULTS_FILE" \
+    "lines 80.00% (8/10), branches 50.00% (2/4)" || return 1
+  run_frontend_summary
+  assert_file_contains "npm summary heading" "$CASE_DIR/summary.out" \
+    "### Frontend coverage" || return 1
+  assert_file_contains "npm summary project" "$CASE_DIR/summary.out" \
+    "- **.** — lines 80.00% (8/10), branches 50.00% (2/4); artifact: frontend-coverage (projects/project-01/index.html)" || return 1
+
+  new_case frontend_cov_yarn_classic
+  printf '{"name":"yarn-classic","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '# yarn lockfile v1\n\n' >"$CASE_DIR/yarn.lock"
+  run_frontend
+  assert_eq "yarn classic test:coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  assert_log_contains "yarn|" || return 1
+  assert_log_contains "|run test:coverage" || return 1
+  assert_log_contains "|install --frozen-lockfile" || return 1
+  assert_frontend_coverage_artifact "yarn classic" || return 1
+
+  new_case frontend_cov_yarn_modern
+  printf '{"name":"yarn-modern","packageManager":"yarn@4.5.0","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '__metadata:\n  version: 8\n' >"$CASE_DIR/yarn.lock"
+  export FAKE_COREPACK_ENABLED="1"
+  export FAKE_COREPACK_YARN_VERSION="4.5.0"
+  run_frontend
+  assert_eq "yarn modern test:coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  assert_log_contains "corepack|" || return 1
+  assert_log_contains "|yarn run test:coverage" || return 1
+  assert_log_contains "|yarn install --immutable" || return 1
+  assert_frontend_coverage_artifact "yarn modern" || return 1
+
+  new_case frontend_cov_pnpm
+  printf '{"name":"pnpm-app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf "lockfileVersion: '9.0'\n" >"$CASE_DIR/pnpm-lock.yaml"
+  run_frontend
+  assert_eq "pnpm test:coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  assert_log_contains "pnpm|" || return 1
+  assert_log_contains "|run test:coverage" || return 1
+  assert_log_contains "|install --frozen-lockfile" || return 1
+  assert_frontend_coverage_artifact "pnpm" || return 1
+}
+
+test_frontend_coverage_validation_and_errors() {
+  new_case frontend_cov_stale_and_no_html
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  mkdir -p "$CASE_DIR/coverage"
+  printf 'stale html\n' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"total":1,"covered":1,"pct":100}}}\n' >"$CASE_DIR/coverage/coverage-summary.json"
+  export FAKE_SKIP_COVERAGE_HTML="1"
+  run_frontend
+  assert_eq "missing HTML exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  run_frontend_summary
+  assert_file_contains "missing HTML summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — test:coverage did not produce HTML report" || return 1
+  assert_file_not_contains "stale coverage report not reused" "$CASE_DIR/summary.out" "100.00%" || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR" ]; then
+    echo "  FAIL: empty coverage directory or artifact kept when HTML report was missing" >&2
+    return 1
+  fi
+
+  new_case frontend_cov_no_dir
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  export FAKE_SKIP_COVERAGE_DIR="1"
+  run_frontend
+  assert_eq "missing coverage directory exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  run_frontend_summary
+  assert_file_contains "missing coverage directory summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — test:coverage did not create coverage directory" || return 1
+
+  new_case frontend_cov_no_json
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  export FAKE_SKIP_COVERAGE_JSON="1"
+  run_frontend
+  assert_eq "missing JSON summary exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  run_frontend_summary
+  assert_file_contains "missing JSON summary message" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — test:coverage did not produce machine-readable report" || return 1
+
+  new_case frontend_cov_bad_json
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  export FAKE_BAD_COVERAGE_JSON="1"
+  run_frontend
+  assert_eq "invalid JSON summary exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Passed" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  run_frontend_summary
+  assert_file_contains "invalid JSON summary message" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — cannot parse machine-readable coverage report" || return 1
+
+  new_case frontend_cov_no_branches
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  export FAKE_OMIT_COVERAGE_BRANCHES="1"
+  run_frontend
+  assert_eq "missing branch metrics exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  run_frontend_summary
+  assert_file_contains "missing branch metrics summary" "$CASE_DIR/summary.out" \
+    "lines 80.00% (8/10), branches n/a" || return 1
+  assert_file_not_contains "missing branch metrics not displayed as zero" \
+    "$CASE_DIR/summary.out" "branches n/a (0/0)" || return 1
+
+  new_case frontend_cov_no_lcov
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  export FAKE_SKIP_LCOV="1"
+  run_frontend
+  assert_eq "optional lcov exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "Coverage" "Passed" || return 1
+  [ -s "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01/index.html" ] || {
+    echo "  FAIL: HTML report missing without lcov.info" >&2
+    return 1
+  }
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01/lcov.info" ]; then
+    echo "  FAIL: lcov.info existed although the tool did not create it" >&2
+    return 1
+  fi
+
+  new_case frontend_cov_command_failure
+  mkdir -p "$CASE_DIR/app"
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage","build":"vite build"}}\n' >"$CASE_DIR/app/package.json"
+  printf '{}\n' >"$CASE_DIR/app/package-lock.json"
+  export FAIL_TEST_COVERAGE_ROOT="app"
+  run_frontend
+  assert_eq "failing test:coverage exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage" "Failed" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  assert_result "Frontend" "build" "Passed" || return 1
+  assert_log_contains "|run test:coverage" || return 1
+  assert_log_contains "|run build" || return 1
+  run_frontend_summary
+  assert_file_contains "failing test:coverage summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — test:coverage failed (exit=1)" || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR/projects" ]; then
+    echo "  FAIL: artifact created after test:coverage failure" >&2
+    return 1
+  fi
+}
+
+test_frontend_coverage_directory_safety() {
+  new_case frontend_cov_unsafe_dir
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  mkdir -p "$CASE_DIR/artifacts"
+  printf 'keep\n' >"$CASE_DIR/artifacts/keep.txt"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/artifacts"
+  run_frontend
+  assert_eq "unsafe frontend coverage dir exit code" "1" "$RUN_RC" || return 1
+  assert_result "Frontend" "Coverage" "Failed" || return 1
+  assert_file_contains "unsafe frontend coverage dir reason" "$CASE_DIR/frontend.out" \
+    "inside the repository outside .audit" || return 1
+  [ -f "$CASE_DIR/artifacts/keep.txt" ] || {
+    echo "  FAIL: unrelated file removed on rejected frontend coverage directory" >&2
+    return 1
+  }
+
+  new_case frontend_cov_symlink_dir
+  printf '{"name":"app","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/package.json"
+  printf '{}\n' >"$CASE_DIR/package-lock.json"
+  mkdir -p "$CASE_DIR/victim"
+  printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
+  if make_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link"; then
+    export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/link"
+    run_frontend
+    assert_eq "symlink frontend coverage dir exit code" "1" "$RUN_RC" || return 1
+    assert_result "Frontend" "Coverage" "Failed" || return 1
+    assert_file_contains "symlink frontend coverage dir reason" "$CASE_DIR/frontend.out" \
+      "must not be a symbolic link" || return 1
+    [ -f "$CASE_DIR/victim/keep.txt" ] || {
+      echo "  FAIL: symlink target was modified by frontend coverage cleanup" >&2
+      return 1
+    }
+    if [ -e "$CASE_DIR/victim/projects" ] || [ -e "$CASE_DIR/victim/projects/project-01" ]; then
+      echo "  FAIL: coverage report written through a symbolic link" >&2
+      return 1
+    fi
+  else
+    echo "  note: symbolic links are not supported here; skipping frontend symlink scenario" >&2
+  fi
+}
+
+test_frontend_coverage_multi_project_no_overwrite() {
+  new_case frontend_cov_multi
+  mkdir -p "$CASE_DIR/api" "$CASE_DIR/web"
+  printf '{"name":"api","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/api/package.json"
+  printf '# yarn lockfile v1\n\n' >"$CASE_DIR/api/yarn.lock"
+  cat >"$CASE_DIR/api/.fake-coverage.env" <<'EOF'
+export FAKE_COVERAGE_LINES_TOTAL="10"
+export FAKE_COVERAGE_LINES_COVERED="1"
+export FAKE_COVERAGE_LINES_PCT="10"
+export FAKE_OMIT_COVERAGE_BRANCHES="1"
+EOF
+  printf '{"name":"web","scripts":{"test:coverage":"vitest run --coverage"}}\n' >"$CASE_DIR/web/package.json"
+  printf '{}\n' >"$CASE_DIR/web/package-lock.json"
+  cat >"$CASE_DIR/web/.fake-coverage.env" <<'EOF'
+export FAKE_COVERAGE_LINES_TOTAL="10"
+export FAKE_COVERAGE_LINES_COVERED="9"
+export FAKE_COVERAGE_LINES_PCT="90"
+export FAKE_COVERAGE_BRANCHES_TOTAL="4"
+export FAKE_COVERAGE_BRANCHES_COVERED="3"
+export FAKE_COVERAGE_BRANCHES_PCT="75"
+EOF
+
+  run_detect
+  assert_eq "multi project detect exit code" "0" "$RUN_RC" || return 1
+  assert_output "frontend_roots" "api web" || return 1
+  run_frontend
+  assert_eq "multi project coverage exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "test:coverage (api)" "Passed" || return 1
+  assert_result "Frontend" "test:coverage (web)" "Passed" || return 1
+  assert_result "Frontend" "Coverage (api)" "Passed" || return 1
+  assert_result "Frontend" "Coverage (web)" "Passed" || return 1
+  [ -s "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01/index.html" ] || {
+    echo "  FAIL: first project coverage artifact missing" >&2
+    return 1
+  }
+  [ -s "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-02/index.html" ] || {
+    echo "  FAIL: second project coverage artifact missing" >&2
+    return 1
+  }
+  assert_file_contains "first project report" \
+    "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01/coverage-summary.json" '"pct": 10' || return 1
+  assert_file_contains "second project report" \
+    "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-02/coverage-summary.json" '"pct": 90' || return 1
+  run_frontend_summary
+  assert_file_contains "multi project summary api" "$CASE_DIR/summary.out" \
+    "- **api** — lines 10.00% (1/10), branches n/a; artifact: frontend-coverage (projects/project-01/index.html)" || return 1
+  assert_file_contains "multi project summary web" "$CASE_DIR/summary.out" \
+    "- **web** — lines 90.00% (9/10), branches 75.00% (3/4); artifact: frontend-coverage (projects/project-02/index.html)" || return 1
+
+  # A second run must not keep stale artifacts from the first run or overwrite
+  # one project's report with another's.
+  printf '{"name":"api","scripts":{"build":"vite build"}}\n' >"$CASE_DIR/api/package.json"
+  : >"$FAKE_LOG"
+  run_frontend
+  assert_eq "multi project rerun exit code" "0" "$RUN_RC" || return 1
+  assert_result "Frontend" "Coverage (api)" "Not Configured" || return 1
+  assert_result "Frontend" "Coverage (web)" "Passed" || return 1
+  if [ -e "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-01" ]; then
+    echo "  FAIL: stale coverage artifact from an earlier run was kept" >&2
+    return 1
+  fi
+  assert_file_contains "surviving project report after rerun" \
+    "$AUDIT_FRONTEND_COVERAGE_DIR/projects/project-02/coverage-summary.json" '"pct": 90' || return 1
+  assert_log_not_matches "api without test:coverage must not run coverage" \
+    'frontend_cov_multi/api\|run test:coverage' || return 1
+  assert_log_contains 'frontend_cov_multi/web|run test:coverage' || return 1
+  run_frontend_summary
+  assert_file_contains "rerun summary not configured project" "$CASE_DIR/summary.out" \
+    "- **api**: Not Configured — package.json does not define test:coverage." || return 1
+  assert_file_contains "rerun summary coverage project" "$CASE_DIR/summary.out" \
+    "- **web** — lines 90.00% (9/10)" || return 1
+}
+
+test_backend_coverage_directory_safety() {
+  new_case backend_cov_keep_unrelated
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
+  mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
+  printf 'keep\n' >"$AUDIT_COVERAGE_DIR/keep.txt"
+  printf 'stale\n' >"$AUDIT_COVERAGE_DIR/report/stale.html"
+  printf 'stale\n' >"$AUDIT_COVERAGE_DIR/TestResults/old/old.cobertura.xml"
+  run_backend
+  assert_eq "custom coverage directory exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR/keep.txt" ] || {
+    echo "  FAIL: unrelated file in coverage directory was removed" >&2
+    return 1
+  }
+  [ -d "$AUDIT_COVERAGE_DIR/TestResults" ] || {
+    echo "  FAIL: coverage results directory was not recreated" >&2
+    return 1
+  }
+  if [ -e "$AUDIT_COVERAGE_DIR/TestResults/old" ] || [ -e "$AUDIT_COVERAGE_DIR/report" ]; then
+    echo "  FAIL: stale backend coverage outputs were not cleaned" >&2
+    return 1
+  fi
+
+  new_case backend_cov_external_dir
+  export AUDIT_COVERAGE_DIR="$TMP_ROOT/backend_external_coverage"
+  rm -rf -- "$AUDIT_COVERAGE_DIR"
+  mkdir -p "$AUDIT_COVERAGE_DIR/report" "$AUDIT_COVERAGE_DIR/TestResults/old"
+  printf 'keep\n' >"$AUDIT_COVERAGE_DIR/keep.txt"
+  printf 'stale\n' >"$AUDIT_COVERAGE_DIR/report/stale.html"
+  printf 'stale\n' >"$AUDIT_COVERAGE_DIR/TestResults/old/old.cobertura.xml"
+  run_backend
+  assert_eq "external coverage directory exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR/keep.txt" ] || {
+    echo "  FAIL: unrelated file in external coverage directory was removed" >&2
+    return 1
+  }
+  [ -d "$AUDIT_COVERAGE_DIR/TestResults" ] || {
+    echo "  FAIL: external coverage results directory was not recreated" >&2
+    return 1
+  }
+  if [ -e "$AUDIT_COVERAGE_DIR/report" ] || [ -e "$AUDIT_COVERAGE_DIR/TestResults/old" ]; then
+    echo "  FAIL: stale outputs in external coverage directory were not cleaned" >&2
+    return 1
+  fi
+
+  new_case backend_cov_stale_results_not_used
+  write_test_csproj "tests/App.Tests.csproj" "sdk"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
+  mkdir -p "$AUDIT_COVERAGE_DIR/TestResults/old" "$AUDIT_COVERAGE_DIR/report"
+  cat >"$AUDIT_COVERAGE_DIR/TestResults/old/coverage.cobertura.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<coverage line-rate="1" branch-rate="1" version="1.9" timestamp="0" lines-covered="10" lines-valid="10" branches-covered="4" branches-valid="4">
+</coverage>
+XML
+  printf 'stale\n' >"$AUDIT_COVERAGE_DIR/report/index.html"
+  export FAKE_SKIP_COBERTURA="1"
+  run_backend
+  assert_eq "stale backend coverage results exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "test" "Passed" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  if [ -e "$AUDIT_COVERAGE_DIR/TestResults/old" ]; then
+    echo "  FAIL: stale Cobertura result survived coverage preparation" >&2
+    return 1
+  fi
+  run_backend_summary
+  assert_file_contains "stale backend results summary" "$CASE_DIR/summary.out" \
+    "Coverage: Failed — dotnet test produced no Cobertura XML" || return 1
+
+  new_case backend_cov_root
+  export AUDIT_COVERAGE_DIR="/"
+  run_backend
+  assert_eq "coverage directory root exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory root reason" "$CASE_DIR/backend.out" \
+    "filesystem root" || return 1
+
+  new_case backend_cov_repo_root
+  printf 'keep\n' >"$CASE_DIR/keep.txt"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR"
+  run_backend
+  assert_eq "coverage directory repo root exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory repo root reason" "$CASE_DIR/backend.out" \
+    "repository root" || return 1
+  [ -f "$CASE_DIR/keep.txt" ] || {
+    echo "  FAIL: repository file removed on rejected coverage directory" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/TestResults" ]; then
+    echo "  FAIL: TestResults created in repository root" >&2
+    return 1
+  fi
+
+  new_case backend_cov_parent
+  mkdir -p "$TMP_ROOT/parent-guard/repo" "$TMP_ROOT/parent-guard"
+  export AUDIT_REPO_ROOT="$TMP_ROOT/parent-guard/repo"
+  export AUDIT_LOG_DIR="$AUDIT_REPO_ROOT/.audit/logs"
+  export AUDIT_RESULTS_FILE="$AUDIT_REPO_ROOT/.audit/results.tsv"
+  export AUDIT_COVERAGE_DIR="$TMP_ROOT/parent-guard"
+  printf 'keep\n' >"$TMP_ROOT/parent-guard/keep.txt"
+  run_backend
+  assert_eq "coverage directory parent exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory parent reason" "$CASE_DIR/backend.out" \
+    "parent of the repository" || return 1
+  [ -f "$TMP_ROOT/parent-guard/keep.txt" ] || {
+    echo "  FAIL: parent directory file removed on rejected coverage directory" >&2
+    return 1
+  }
+  if [ -e "$TMP_ROOT/parent-guard/TestResults" ]; then
+    echo "  FAIL: TestResults created in parent of repository" >&2
+    return 1
+  fi
+
+  new_case backend_cov_git
+  mkdir -p "$CASE_DIR/.git"
+  printf 'keep\n' >"$CASE_DIR/.git/keep.txt"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.git"
+  run_backend
+  assert_eq "coverage directory .git exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory .git reason" "$CASE_DIR/backend.out" \
+    "inside .git" || return 1
+  [ -f "$CASE_DIR/.git/keep.txt" ] || {
+    echo "  FAIL: .git file removed on rejected coverage directory" >&2
+    return 1
+  }
+
+  new_case backend_cov_inside_repo
+  mkdir -p "$CASE_DIR/artifacts"
+  printf 'keep\n' >"$CASE_DIR/artifacts/keep.txt"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/artifacts/cov"
+  run_backend
+  assert_eq "coverage directory inside repo exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory inside repo reason" "$CASE_DIR/backend.out" \
+    "inside the repository outside .audit" || return 1
+  [ -f "$CASE_DIR/artifacts/keep.txt" ] || {
+    echo "  FAIL: unrelated file inside repository removed on rejection" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/artifacts/cov" ]; then
+    echo "  FAIL: rejected coverage directory was left behind inside repository" >&2
+    return 1
+  fi
+
+  new_case backend_cov_local_audit
+  mkdir -p "$CASE_DIR/.audit"
+  printf 'keep\n' >"$CASE_DIR/.audit/keep.txt"
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/coverage-local"
+  run_backend
+  assert_eq "local .audit coverage directory exit code" "0" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Not Configured" || return 1
+  [ -d "$AUDIT_COVERAGE_DIR/TestResults" ] || {
+    echo "  FAIL: local .audit coverage directory was not prepared" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/.audit/keep.txt" ] || {
+    echo "  FAIL: unrelated .audit file removed" >&2
+    return 1
+  }
+
+  new_case backend_cov_symlink
+  mkdir -p "$CASE_DIR/victim"
+  printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
+  if make_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/link"; then
+    export AUDIT_COVERAGE_DIR="$CASE_DIR/link"
+    run_backend
+    assert_eq "symlink coverage directory exit code" "1" "$RUN_RC" || return 1
+    assert_result "Backend" "Coverage" "Failed" || return 1
+    assert_file_contains "symlink coverage directory reason" "$CASE_DIR/backend.out" \
+      "must not be a symbolic link" || return 1
+    [ -f "$CASE_DIR/victim/keep.txt" ] || {
+      echo "  FAIL: symlink target was modified by backend coverage cleanup" >&2
+      return 1
+    }
+    if [ -e "$CASE_DIR/victim/TestResults" ] || [ -e "$CASE_DIR/victim/report" ]; then
+      echo "  FAIL: coverage output was prepared through a symbolic link" >&2
+      return 1
+    fi
+  else
+    echo "  note: symbolic links are not supported here; skipping backend symlink scenario" >&2
+  fi
+
+  new_case backend_cov_output_symlink
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
+  mkdir -p "$AUDIT_COVERAGE_DIR" "$CASE_DIR/victim"
+  printf 'keep\n' >"$CASE_DIR/victim/keep.txt"
+  if make_dir_symlink "$CASE_DIR/victim" "$AUDIT_COVERAGE_DIR/TestResults"; then
+    run_backend
+    assert_eq "symlink coverage output exit code" "1" "$RUN_RC" || return 1
+    assert_result "Backend" "Coverage" "Failed" || return 1
+    assert_file_contains "symlink coverage output reason" "$CASE_DIR/backend.out" \
+      "refusing to clean symbolic link" || return 1
+    [ -f "$CASE_DIR/victim/keep.txt" ] || {
+      echo "  FAIL: symlink output target was modified" >&2
+      return 1
+    }
+  else
+    echo "  note: symbolic links are not supported here; skipping backend output symlink scenario" >&2
+  fi
+
+  new_case backend_cov_report_file
+  export AUDIT_COVERAGE_DIR="$CASE_DIR/.audit/custom-coverage"
+  mkdir -p "$AUDIT_COVERAGE_DIR"
+  printf 'keep\n' >"$AUDIT_COVERAGE_DIR/report"
+  run_backend
+  assert_eq "non-directory coverage output exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "non-directory coverage output reason" "$CASE_DIR/backend.out" \
+    "coverage output path is not a directory" || return 1
+  [ -f "$AUDIT_COVERAGE_DIR/report" ] || {
+    echo "  FAIL: unrelated file at report path was removed" >&2
+    return 1
+  }
+
+  new_case backend_cov_home
+  mkdir -p "$CASE_DIR/fake-home"
+  printf 'keep\n' >"$CASE_DIR/fake-home/keep.txt"
+  export HOME="$CASE_DIR/fake-home"
+  export AUDIT_COVERAGE_DIR="$HOME"
+  run_backend
+  assert_eq "coverage directory home exit code" "1" "$RUN_RC" || return 1
+  assert_result "Backend" "Coverage" "Failed" || return 1
+  assert_file_contains "coverage directory home reason" "$CASE_DIR/backend.out" \
+    "home directory" || return 1
+  [ -f "$CASE_DIR/fake-home/keep.txt" ] || {
+    echo "  FAIL: home directory file removed on rejected coverage directory" >&2
+    return 1
+  }
+  if [ -e "$CASE_DIR/fake-home/TestResults" ]; then
+    echo "  FAIL: TestResults created in home directory" >&2
+    return 1
+  fi
+}
+
+test_sqlfluff_integration_contract() {
+  local case_dir="$TMP_ROOT/sqlfluff_integration"
+  local bin="$TMP_ROOT/sqlfluff_integration_bin"
+  mkdir -p "$bin" "$case_dir"
+  cat >"$bin/sqlfluff" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'sqlfluff|%s|argc=%s\n' "$(pwd)" "$#"
+  for arg in "$@"; do
+    printf 'arg|%s\n' "$arg"
+  done
+} >>"${INTEGRATION_LOG:?}"
+case " $* " in
+  *" --version "*)
+    echo "sqlfluff, version ${FAKE_SQLFLUFF_VERSION:-4.6.1}"
+    exit 0
+    ;;
+esac
+last=""
+for arg in "$@"; do
+  last=$arg
+done
+if [ ! -f "$last" ]; then
+  echo "unexpected SQL file path: $last" >&2
+  exit 2
+fi
+if grep -q 'SELEC 1;' "$last"; then
+  echo "PRS: Line 1, Position 1: Found unparsable section: 'SELEC 1;'" >&2
+  exit 1
+fi
+if ! grep -q 'SELECT 1;' "$last"; then
+  echo "unexpected SQL content in $last" >&2
+  exit 2
+fi
+echo "All Finished!"
+exit 0
+EOF
+  chmod +x "$bin/sqlfluff"
+
+  if grep -q -- '--nofail' "$TESTS_DIR/sqlfluff-integration.sh"; then
+    echo "  FAIL: integration test must not use --nofail" >&2
+    return 1
+  fi
+
+  local rc=0
+  mkdir -p "$case_dir/tmp"
+  : >"$case_dir/log"
+  : >"$case_dir/summary.md"
+  env \
+    PATH="$bin:$ORIGINAL_PATH" \
+    INTEGRATION_LOG="$case_dir/log" \
+    GITHUB_STEP_SUMMARY="$case_dir/summary.md" \
+    TMPDIR="$case_dir/tmp" \
+    bash "$TESTS_DIR/sqlfluff-integration.sh" >"$case_dir/out" 2>&1 || rc=$?
+  assert_eq "sqlfluff integration exit code" "0" "$rc" || return 1
+  assert_file_contains "sqlfluff integration output" "$case_dir/out" \
+    "SQLFluff integration passed" || return 1
+  assert_file_contains "sqlfluff integration summary" "$case_dir/summary.md" \
+    "### SQLFluff integration" || return 1
+  assert_file_contains "sqlfluff integration summary result" "$case_dir/summary.md" \
+    "accepted valid PostgreSQL SQL and rejected syntactically invalid SQL" || return 1
+  assert_file_contains "sqlfluff integration config path" "$case_dir/log" \
+    "arg|$REPO_ROOT/.sqlfluff" || return 1
+  assert_file_contains "sqlfluff integration lint command" "$case_dir/log" \
+    "arg|lint" || return 1
+  if ! grep -qE '^sqlfluff\|.*\|argc=5$' "$case_dir/log"; then
+    echo "  FAIL: integration test did not pass expected SQLFluff arguments" >&2
+    sed -n '1,60p' "$case_dir/log" | sed 's/^/    /' >&2
+    return 1
+  fi
+
+  local valid_path invalid_path
+  valid_path=$(sed -n 's/^arg|//p' "$case_dir/log" | grep -F 'valid query.sql' | head -n 1)
+  invalid_path=$(sed -n 's/^arg|//p' "$case_dir/log" | grep -F 'invalid query.sql' | head -n 1)
+  [ -n "$valid_path" ] || {
+    echo "  FAIL: integration test did not pass the valid SQL file path" >&2
+    return 1
+  }
+  [ -n "$invalid_path" ] || {
+    echo "  FAIL: integration test did not pass the invalid SQL file path" >&2
+    return 1
+  }
+  if [ -e "$valid_path" ] || [ -e "$invalid_path" ]; then
+    echo "  FAIL: integration test temporary SQL files were not removed" >&2
+    return 1
+  fi
+  if [ -n "$(find "$case_dir/tmp" -mindepth 1 2>/dev/null)" ]; then
+    echo "  FAIL: integration test left files in its temporary directory" >&2
+    return 1
+  fi
+
+  rc=0
+  mkdir -p "$case_dir/mismatch-tmp"
+  : >"$case_dir/mismatch.log"
+  : >"$case_dir/mismatch-summary.md"
+  env \
+    PATH="$bin:$ORIGINAL_PATH" \
+    FAKE_SQLFLUFF_VERSION="9.9.9" \
+    INTEGRATION_LOG="$case_dir/mismatch.log" \
+    GITHUB_STEP_SUMMARY="$case_dir/mismatch-summary.md" \
+    TMPDIR="$case_dir/mismatch-tmp" \
+    bash "$TESTS_DIR/sqlfluff-integration.sh" >"$case_dir/mismatch.out" 2>&1 || rc=$?
+  assert_eq "sqlfluff version mismatch exit code" "1" "$rc" || return 1
+  assert_file_contains "sqlfluff version mismatch output" "$case_dir/mismatch.out" \
+    "does not match pinned version" || return 1
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -950,6 +1784,13 @@ run_test test_coverage_failures_are_visible_after_passing_tests
 run_test test_sql_lint_skips_without_tracked_sql
 run_test test_sql_lint_passes_tracked_paths_safely
 run_test test_sql_lint_failure_is_reported
+run_test test_frontend_coverage_not_configured
+run_test test_frontend_coverage_package_managers
+run_test test_frontend_coverage_validation_and_errors
+run_test test_frontend_coverage_directory_safety
+run_test test_frontend_coverage_multi_project_no_overwrite
+run_test test_backend_coverage_directory_safety
+run_test test_sqlfluff_integration_contract
 
 # Audit-system tests live in their own file because they build full fixture
 # repositories and exercise git/gh publication flows.
