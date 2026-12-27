@@ -9,6 +9,13 @@
 # runs only the checks the project actually declares. Anything the project does
 # not configure is reported as "Not Configured" instead of being silently
 # treated as passed.
+#
+# Coverage follows an explicit contract: a project opts in by declaring the
+# "test:coverage" script in package.json. When it is present, only that command
+# is executed and it must produce coverage/index.html and
+# coverage/coverage-summary.json. Reports from every project are copied into a
+# separate project-NN directory under AUDIT_FRONTEND_COVERAGE_DIR/projects, so
+# multiple projects never overwrite each other.
 
 set -uo pipefail
 
@@ -23,11 +30,254 @@ SECTION="Frontend"
 # that their results and log files stay distinguishable.
 LABEL_SUFFIX=""
 
+# Ordinal of the project currently being checked and whether the shared
+# frontend coverage output directory could be prepared safely.
+PROJECT_INDEX=0
+FRONTEND_COVERAGE_READY=0
+
+# Validates and cleans only the known generated subdirectory of
+# AUDIT_FRONTEND_COVERAGE_DIR. Unrelated files in a user-provided directory are
+# left untouched, and unsafe locations are refused by prepare_safe_output_dir.
+prepare_frontend_coverage() {
+  local requested=${AUDIT_FRONTEND_COVERAGE_DIR:-$AUDIT_LOG_DIR/frontend-coverage}
+  local resolved
+
+  resolved=$(prepare_safe_output_dir "$requested" "AUDIT_FRONTEND_COVERAGE_DIR") || return 1
+  if [ -L "$resolved/projects" ] ||
+    { [ -e "$resolved/projects" ] && [ ! -d "$resolved/projects" ]; }; then
+    echo "error: refusing to clean unsafe projects path in AUDIT_FRONTEND_COVERAGE_DIR: $resolved/projects" >&2
+    return 1
+  fi
+  rm -rf -- "$resolved/projects" || return 1
+  AUDIT_FRONTEND_COVERAGE_DIR=$resolved
+  export AUDIT_FRONTEND_COVERAGE_DIR
+}
+
 record_scripts_not_verified() {
   local reason=$1 script
   for script in format lint typecheck test build; do
     record "$SECTION" "$script$LABEL_SUFFIX" "Not Verified" "$reason"
   done
+  if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+    record "$SECTION" "Coverage$LABEL_SUFFIX" "Not Verified" "$reason"
+  fi
+}
+
+# Removes stale coverage output of the current project before test:coverage
+# runs, so results left from an earlier run can never be mistaken for fresh
+# coverage. Only the project's own coverage directory is touched.
+clear_frontend_coverage_output() {
+  local dir=$1/coverage
+  if [ -L "$dir" ]; then
+    echo "error: refusing to clean symbolic link coverage directory: $dir" >&2
+    return 1
+  fi
+  if [ -e "$dir" ]; then
+    if [ ! -d "$dir" ]; then
+      echo "error: coverage output path is not a directory: $dir" >&2
+      return 1
+    fi
+    rm -rf -- "$dir" || return 1
+  fi
+  return 0
+}
+
+# Reads the real coverage-summary.json produced by the project's coverage tool
+# and prints TSV: line percent, covered lines, total lines, branch percent,
+# covered branches, total branches. Percentages are taken from the report (the
+# `pct` fields); nothing is recalculated from the counters. Missing or
+# non-numeric branch data is reported as "n/a" with 0/0 counters.
+frontend_coverage_metrics() {
+  local file=$1
+  node -e '
+    const fs = require("fs");
+    const path = process.argv[1];
+    const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    } catch (error) {
+      console.error("coverage-summary.json is not valid JSON");
+      process.exit(1);
+    }
+    const total = data && data.total;
+    if (!total || typeof total !== "object" || !total.lines ||
+        !isNumber(total.lines.covered) || !isNumber(total.lines.total)) {
+      console.error("coverage-summary.json has no total.lines counters");
+      process.exit(1);
+    }
+    const lines = total.lines;
+    const linePct = lines.total > 0 && isNumber(lines.pct) ? lines.pct.toFixed(2) : "n/a";
+    let branchPct = "n/a";
+    let branchesCovered = 0;
+    let branchesTotal = 0;
+    if (total.branches && typeof total.branches === "object" &&
+        isNumber(total.branches.covered) && isNumber(total.branches.total)) {
+      branchesCovered = total.branches.covered;
+      branchesTotal = total.branches.total;
+      if (branchesTotal > 0 && isNumber(total.branches.pct)) {
+        branchPct = total.branches.pct.toFixed(2);
+      }
+    }
+    process.stdout.write([
+      linePct,
+      lines.covered,
+      lines.total,
+      branchPct,
+      branchesCovered,
+      branchesTotal,
+    ].join("\t") + "\n");
+  ' "$file"
+}
+
+# Validates the coverage report of one project, copies it into a unique
+# directory under AUDIT_FRONTEND_COVERAGE_DIR (projects/project-NN/) and
+# records the Coverage row.
+collect_frontend_coverage() {
+  local root=$1
+  local source=$root/coverage
+  local label="Coverage$LABEL_SUFFIX"
+  local dest_rel dest metrics line_pct lines_covered lines_total
+  local branch_pct branches_covered branches_total line_display branch_display
+  local branch_count_display=""
+  local number_re='^[0-9]+(\.[0-9]+)?$'
+
+  if [ "$FRONTEND_COVERAGE_READY" -ne 1 ]; then
+    return 1
+  fi
+  if [ -L "$source" ] || [ ! -d "$source" ]; then
+    record "$SECTION" "$label" "Failed" \
+      "test:coverage did not create coverage directory: $source"
+    return 1
+  fi
+  if [ -L "$source/index.html" ] || [ ! -s "$source/index.html" ]; then
+    record "$SECTION" "$label" "Failed" \
+      "test:coverage did not produce HTML report: $source/index.html"
+    return 1
+  fi
+  if [ -L "$source/coverage-summary.json" ] || [ ! -s "$source/coverage-summary.json" ]; then
+    record "$SECTION" "$label" "Failed" \
+      "test:coverage did not produce machine-readable report: $source/coverage-summary.json"
+    return 1
+  fi
+
+  if ! metrics=$(frontend_coverage_metrics "$source/coverage-summary.json" \
+    2>"$AUDIT_LOG_DIR/Frontend-coverage-parse.log"); then
+    record "$SECTION" "$label" "Failed" \
+      "cannot parse machine-readable coverage report: $source/coverage-summary.json"
+    return 1
+  fi
+  IFS=$'\t' read -r line_pct lines_covered lines_total \
+    branch_pct branches_covered branches_total <<<"$metrics"
+
+  if ! {
+    [[ $line_pct =~ $number_re || $line_pct = "n/a" ]] &&
+      [[ $lines_covered =~ ^[0-9]+$ && $lines_total =~ ^[0-9]+$ ]] &&
+      [[ $branch_pct =~ $number_re || $branch_pct = "n/a" ]] &&
+      [[ $branches_covered =~ ^[0-9]+$ && $branches_total =~ ^[0-9]+$ ]]
+  }; then
+    record "$SECTION" "$label" "Failed" \
+      "machine-readable coverage report has invalid metrics: $source/coverage-summary.json"
+    return 1
+  fi
+
+  if [ "$line_pct" = "n/a" ]; then
+    line_display="n/a"
+  else
+    line_display="${line_pct}%"
+  fi
+  if [ "$branch_pct" = "n/a" ]; then
+    branch_display="n/a"
+  else
+    branch_display="${branch_pct}%"
+    branch_count_display=" ($branches_covered/$branches_total)"
+  fi
+
+  dest_rel="projects/project-$(printf '%02d' "$PROJECT_INDEX")"
+  dest="$AUDIT_FRONTEND_COVERAGE_DIR/$dest_rel"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    record "$SECTION" "$label" "Failed" \
+      "refusing to overwrite existing coverage artifact directory: $dest_rel"
+    return 1
+  fi
+  if ! mkdir -p -- "$dest"; then
+    record "$SECTION" "$label" "Failed" \
+      "cannot create coverage artifact directory: $dest_rel"
+    return 1
+  fi
+  if ! cp -R -- "$source/." "$dest/" 2>>"$AUDIT_LOG_DIR/Frontend-coverage-copy.log"; then
+    rm -rf -- "$dest" 2>/dev/null || true
+    record "$SECTION" "$label" "Failed" \
+      "cannot copy coverage report to artifact directory: $dest_rel"
+    return 1
+  fi
+  if [ ! -s "$dest/index.html" ] || [ ! -s "$dest/coverage-summary.json" ]; then
+    rm -rf -- "$dest" 2>/dev/null || true
+    record "$SECTION" "$label" "Failed" \
+      "copied coverage report is incomplete: $dest_rel"
+    return 1
+  fi
+
+  # Coverage has been copied safely; remove the generated output from the
+  # checked-out project so it does not pollute later checks.
+  rm -rf -- "$source" 2>/dev/null || true
+
+  record "$SECTION" "$label" "Passed" \
+    "project: $root; lines $line_display ($lines_covered/$lines_total), branches $branch_display$branch_count_display; artifact: frontend-coverage ($dest_rel/index.html)"
+  return 0
+}
+
+# Runs either test:coverage (when declared) or the ordinary test script.
+# test:coverage is an explicit opt-in contract: plain `test` is not run next to
+# it, so projects whose `test` already includes coverage are not tested twice.
+run_test_scripts() {
+  local root=$1
+  shift
+  local runner=("$@")
+  local coverage_label="Coverage$LABEL_SUFFIX"
+  local test_status=0
+
+  if json_has_script "$root/package.json" "test:coverage"; then
+    if [ -L "$root/coverage" ] ||
+      { [ -e "$root/coverage" ] && [ ! -d "$root/coverage" ]; }; then
+      record "$SECTION" "test:coverage$LABEL_SUFFIX" "Failed" \
+        "unsafe coverage output path in $root"
+      if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+        record "$SECTION" "$coverage_label" "Failed" \
+          "refusing to use unsafe coverage directory: $root/coverage"
+      fi
+      return 0
+    fi
+    if ! clear_frontend_coverage_output "$root"; then
+      record "$SECTION" "test:coverage$LABEL_SUFFIX" "Failed" \
+        "cannot remove stale coverage directory in $root"
+      if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+        record "$SECTION" "$coverage_label" "Failed" \
+          "cannot remove stale coverage directory: $root/coverage"
+      fi
+      return 0
+    fi
+
+    if run_check "$SECTION" "test:coverage$LABEL_SUFFIX" "$root" \
+      "${runner[@]}" run test:coverage; then
+      if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+        collect_frontend_coverage "$root" || true
+      fi
+    else
+      test_status=$?
+      if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+        record "$SECTION" "$coverage_label" "Failed" \
+          "project: $root; test:coverage failed (exit=$test_status); no coverage report generated"
+      fi
+    fi
+    return 0
+  fi
+
+  run_declared_script "$root" "test$LABEL_SUFFIX" test "${runner[@]}"
+  if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+    record "$SECTION" "$coverage_label" "Not Configured" \
+      "project: $root; package.json does not define test:coverage"
+  fi
 }
 
 # Runs a script declared by the project, or reports that it is not configured.
@@ -137,7 +387,7 @@ check_root() {
   run_declared_script "$root" "format$LABEL_SUFFIX" format "${runner[@]}"
   run_declared_script "$root" "lint$LABEL_SUFFIX" lint "${runner[@]}"
   run_declared_script "$root" "typecheck$LABEL_SUFFIX" typecheck "${runner[@]}"
-  run_declared_script "$root" "test$LABEL_SUFFIX" test "${runner[@]}"
+  run_test_scripts "$root" "${runner[@]}"
   run_declared_script "$root" "build$LABEL_SUFFIX" build "${runner[@]}"
 }
 
@@ -163,8 +413,18 @@ main() {
     return 1
   fi
 
-  local root
+  FRONTEND_COVERAGE_READY=0
+  if prepare_frontend_coverage; then
+    FRONTEND_COVERAGE_READY=1
+  else
+    record "$SECTION" "Coverage" "Failed" \
+      "cannot prepare coverage output directory; set AUDIT_FRONTEND_COVERAGE_DIR to a dedicated directory"
+  fi
+
+  local root index=0
   for root in "${roots[@]}"; do
+    index=$((index + 1))
+    PROJECT_INDEX=$index
     if [ "${#roots[@]}" -gt 1 ]; then
       LABEL_SUFFIX=" ($root)"
     else
@@ -172,6 +432,12 @@ main() {
     fi
     check_root "$root"
   done
+
+  if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+    # Keep the artifact path absent when no project produced a coverage report.
+    rmdir -- "$AUDIT_FRONTEND_COVERAGE_DIR/projects" 2>/dev/null || true
+    rmdir -- "$AUDIT_FRONTEND_COVERAGE_DIR" 2>/dev/null || true
+  fi
 
   if audit_run_failed; then
     return 1

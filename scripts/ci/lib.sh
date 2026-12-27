@@ -760,6 +760,105 @@ frontend_pnpm_runner() {
 }
 
 # ---------------------------------------------------------------------------
+# Safe output directories
+# ---------------------------------------------------------------------------
+
+# prepare_safe_output_dir <requested-path> <variable-name>
+# Validates that a directory used for generated coverage output is safe to
+# clean and prints its canonical path. Refuses empty paths, symbolic links,
+# filesystem roots, the repository root, parents of the repository, anything
+# inside .git, the home directory, and arbitrary directories inside the
+# repository. Inside the repository only .audit and its subdirectories are
+# allowed, so the local scripts/audit.sh workflow keeps working.
+prepare_safe_output_dir() {
+  local requested=$1 name=${2:-output directory}
+  local repo_real resolved home_real existed=0 rejected=""
+
+  while [ "${requested%/}" != "$requested" ] && [ "$requested" != "/" ]; do
+    requested=${requested%/}
+  done
+  if [ -z "$requested" ]; then
+    echo "error: $name must not be empty" >&2
+    return 1
+  fi
+  if [ -L "$requested" ]; then
+    echo "error: $name must not be a symbolic link: $requested" >&2
+    return 1
+  fi
+  if [ -e "$requested" ]; then
+    if [ ! -d "$requested" ]; then
+      echo "error: $name is not a directory: $requested" >&2
+      return 1
+    fi
+    existed=1
+  fi
+
+  if ! repo_real=$(cd -- "$AUDIT_REPO_ROOT" 2>/dev/null && pwd -P); then
+    echo "error: repository root does not exist: $AUDIT_REPO_ROOT" >&2
+    return 1
+  fi
+  if ! mkdir -p -- "$requested"; then
+    echo "error: cannot create $name: $requested" >&2
+    return 1
+  fi
+  if [ ! -d "$requested" ]; then
+    echo "error: $name is not a directory: $requested" >&2
+    [ "$existed" -eq 1 ] || rmdir -- "$requested" 2>/dev/null || true
+    return 1
+  fi
+  if ! resolved=$(cd -- "$requested" && pwd -P); then
+    echo "error: cannot resolve $name: $requested" >&2
+    [ "$existed" -eq 1 ] || rmdir -- "$requested" 2>/dev/null || true
+    return 1
+  fi
+
+  case $resolved in
+    / | // | /cygdrive | /[A-Za-z] | /[A-Za-z]/)
+      rejected="filesystem root"
+      ;;
+  esac
+  if [ -z "$rejected" ] && [ "$resolved" = "$repo_real" ]; then
+    rejected="repository root"
+  fi
+  if [ -z "$rejected" ]; then
+    case $repo_real in
+      "$resolved"/*) rejected="parent of the repository" ;;
+    esac
+  fi
+  if [ -z "$rejected" ]; then
+    case $resolved in
+      "$repo_real/.git" | "$repo_real/.git"/*) rejected="inside .git" ;;
+    esac
+  fi
+  if [ -z "$rejected" ] && [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+    home_real=$(cd -- "$HOME" 2>/dev/null && pwd -P) || home_real=""
+    if [ -n "$home_real" ] && [ "$resolved" = "$home_real" ]; then
+      rejected="home directory"
+    fi
+  fi
+  if [ -z "$rejected" ]; then
+    case $resolved in
+      "$repo_real"/*)
+        case $resolved in
+          "$repo_real/.audit" | "$repo_real/.audit"/*) ;;
+          *) rejected="inside the repository outside .audit" ;;
+        esac
+        ;;
+    esac
+  fi
+
+  if [ -n "$rejected" ]; then
+    echo "error: refusing to use $name ($rejected): $resolved" >&2
+    if [ "$existed" -eq 0 ]; then
+      rmdir -- "$requested" 2>/dev/null || true
+    fi
+    return 1
+  fi
+
+  printf '%s\n' "$resolved"
+}
+
+# ---------------------------------------------------------------------------
 # Backend coverage
 # ---------------------------------------------------------------------------
 
@@ -807,4 +906,92 @@ render_coverage_summary() {
       echo "Coverage: $status — ${detail:-no details.}"
       ;;
   esac
+}
+
+# Splits a frontend coverage detail string of the form
+# "project: <root>; <message>" and prints its parts as TSV.
+frontend_coverage_detail_parts() {
+  local detail=$1 project="." rest=$1
+  case $detail in
+    "project: "*)
+      project=${detail#project: }
+      project=${project%%;*}
+      case $detail in
+        *"; "*) rest=${detail#project: *; } ;;
+      esac
+      ;;
+  esac
+  printf '%s\t%s\n' "$project" "$rest"
+}
+
+# Renders Frontend coverage results recorded by scripts/ci/frontend.sh for
+# GitHub Actions. Every project row is taken from the TSV results file, and
+# percentages come from the real coverage-summary.json parsed by frontend.sh.
+render_frontend_coverage_summary() {
+  local results=${1:-${AUDIT_RESULTS_FILE:-}}
+  local rows="" check status detail count=0 i project rest parts
+  local checks=() statuses=() details=()
+
+  if [ -z "$results" ] || [ ! -f "$results" ]; then
+    return 0
+  fi
+
+  rows=$(awk -F'\t' '
+    $1 == "Frontend" && ($2 == "Coverage" || $2 ~ /^Coverage \(/) {
+      last[$2] = $3 "\t" $4
+    }
+    END { for (key in last) print key "\t" last[key] }
+  ' "$results" | LC_ALL=C sort)
+  [ -n "$rows" ] || return 0
+
+  while IFS=$'\t' read -r check status detail; do
+    [ -n "$check" ] || continue
+    checks+=("$check")
+    statuses+=("$status")
+    details+=("$detail")
+  done <<<"$rows"
+  count=${#checks[@]}
+
+  parts=$(frontend_coverage_detail_parts "${details[0]}")
+  project=${parts%%$'\t'*}
+  rest=${parts#*$'\t'}
+
+  if [ "$count" -eq 1 ]; then
+    case ${statuses[0]} in
+      "Not Configured")
+        echo 'Coverage: Not Configured — package.json does not define test:coverage.'
+        return 0
+        ;;
+      "Failed")
+        echo "Coverage: Failed — ${rest:-frontend coverage report generation failed.}"
+        return 0
+        ;;
+      "Not Verified")
+        echo "Coverage: Not Verified — ${rest:-frontend coverage could not be verified.}"
+        return 0
+        ;;
+    esac
+  fi
+
+  echo '### Frontend coverage'
+  echo ''
+  for ((i = 0; i < count; i++)); do
+    parts=$(frontend_coverage_detail_parts "${details[i]}")
+    project=${parts%%$'\t'*}
+    rest=${parts#*$'\t'}
+    case ${statuses[i]} in
+      "Passed")
+        printf -- '- **%s** — %s\n' "$project" "$rest"
+        ;;
+      "Failed")
+        printf -- '- **%s**: Failed — %s\n' "$project" "${rest:-frontend coverage report generation failed.}"
+        ;;
+      "Not Configured")
+        printf -- '- **%s**: Not Configured — package.json does not define test:coverage.\n' "$project"
+        ;;
+      *)
+        printf -- '- **%s**: %s — %s\n' "$project" "${statuses[i]}" "${rest:-no details}"
+        ;;
+    esac
+  done
 }
