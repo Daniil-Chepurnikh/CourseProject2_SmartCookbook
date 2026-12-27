@@ -166,6 +166,7 @@ jobs:
     env:
       AUDIT_LOG_DIR: /tmp/smartcookbook-audit/frontend
       AUDIT_RESULTS_FILE: /tmp/smartcookbook-audit/frontend-results.tsv
+      AUDIT_FRONTEND_COVERAGE_DIR: /tmp/smartcookbook-audit/frontend-coverage
 
     steps:
       - name: Checkout repository
@@ -190,6 +191,8 @@ jobs:
             if [ -f scripts/ci/lib.sh ]; then
               . scripts/ci/lib.sh
               render_markdown "$AUDIT_RESULTS_FILE"
+              echo ''
+              render_frontend_coverage_summary "$AUDIT_RESULTS_FILE"
             else
               echo '_Скрипты проверки недоступны._'
             fi
@@ -201,6 +204,15 @@ jobs:
         with:
           name: frontend-check-logs
           path: /tmp/smartcookbook-audit/frontend
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload frontend coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-coverage
+          path: /tmp/smartcookbook-audit/frontend-coverage
           if-no-files-found: ignore
           retention-days: 14
 
@@ -222,6 +234,9 @@ jobs:
 
       - name: Install SQLFluff
         run: python -m pip install --disable-pip-version-check -r requirements-sqlfluff.txt
+
+      - name: Run SQLFluff integration test
+        run: bash scripts/ci/tests/sqlfluff-integration.sh
 
       - name: Lint SQL
         run: bash scripts/ci/sql-lint.sh

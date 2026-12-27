@@ -1,7 +1,7 @@
 # CI и локальные проверки
 
-Документ описывает SQLFluff-линтинг и сбор покрытия .NET в CI SmartCookbook,
-правила конфигурации и способы повторить проверки локально.
+Документ описывает SQLFluff-линтинг и сбор покрытия .NET и Frontend в CI
+SmartCookbook, правила конфигурации и способы повторить проверки локально.
 
 ## Обзор workflow
 
@@ -13,8 +13,8 @@
 | `shell-tests` | Запускает регрессионные тесты `scripts/ci/*.sh` на временных фикстурах. |
 | `detect` | Определяет наличие .NET-проектов и frontend-пакетов, публикует Summary. |
 | `backend` | Выполняет `restore`, сборку `Release`, проверку форматирования и тесты .NET; при наличии тестовых проектов собирает покрытие. |
-| `frontend` | Устанавливает зависимости и запускает объявленные в `package.json` проверки. |
-| `sql-lint` | Ставит SQLFluff на Python 3.12 и проверяет все отслеживаемые Git файлы `*.sql`. |
+| `frontend` | Устанавливает зависимости и запускает объявленные в `package.json` проверки; при наличии `test:coverage` собирает покрытие Frontend. |
+| `sql-lint` | Ставит SQLFluff на Python 3.12, выполняет интеграционный тест настоящего SQLFluff и проверяет все отслеживаемые Git файлы `*.sql`. |
 
 Все действия закреплены по SHA. У job нет прав на запись в репозиторий, а
 существующие артефакты логов и проверки безопасности сохранены.
@@ -72,7 +72,25 @@ python -m sqlfluff fix path/to/query.sql
 
 Фиктивные SQL-файлы в репозиторий не добавляются. Job `sql-lint` использует
 `actions/setup-python`, устанавливает зависимости из
-`requirements-sqlfluff.txt` и запускает тот же скрипт.
+`requirements-sqlfluff.txt`, затем запускает интеграционный тест
+`scripts/ci/tests/sqlfluff-integration.sh` и только после него — `sql-lint.sh`.
+
+### Интеграционный тест установленного SQLFluff
+
+`scripts/ci/tests/sqlfluff-integration.sh` проверяет реально установленный
+SQLFluff (без подмены из регрессионных тестов) с корневым `.sqlfluff`:
+
+1. Сверяет версию установленного `sqlfluff --version` с версией, закреплённой в
+   `requirements-sqlfluff.txt`.
+2. Создаёт временные файлы вне репозитория (`mktemp -d`) и удаляет их через
+   `trap` при любом завершении.
+3. Убеждается, что валидный PostgreSQL-запрос `SELECT 1;` принимается с
+   конфигурацией `.sqlfluff` из корня репозитория.
+4. Убеждается, что синтаксически неверный `SELEC 1;` возвращает ненулевой код
+   и что причина — ошибка разбора SQL, а не сбой установки.
+5. Пишет результат в GitHub Actions Summary. Тест выполняется всегда, даже
+   если в репозитории нет отслеживаемых `.sql` файлов; `sql-lint.sh` при их
+   отсутствии по-прежнему сообщает `Skipped`.
 
 ## Покрытие .NET
 
@@ -154,6 +172,24 @@ dotnet sln CourseProject2_SmartCookbook.slnx add Back-end.Tests/Back-end.Tests.c
 выводятся проценты и счётчики (`покрыто/всего`). ReportGenerator запускается
 только при наличии тестовых проектов и результатов тестов.
 
+### Безопасность каталога покрытия Backend
+
+`scripts/ci/backend.sh` перед очисткой проверяет `AUDIT_COVERAGE_DIR` (по
+умолчанию `$AUDIT_LOG_DIR/coverage`) и отказывается работать, если путь:
+
+- пустой или указывает на символическую ссылку;
+- является корнем файловой системы, корнем репозитория, домашним каталогом или
+  родительским каталогом репозитория;
+- находится внутри `.git` или внутри репозитория вне `.audit` (локальный
+  сценарий `scripts/audit.sh` использует `<repo>/.audit`, поэтому он разрешён);
+- содержит символические ссылки или не-каталоги на месте известных выходов
+  `TestResults`, `report`, `coverage-summary.md`.
+
+Удаляются только известные выходы (`TestResults`, `report`,
+`coverage-summary.md`). Посторонние файлы в пользовательском каталоге не
+удаляются, а устаревшие результаты прошлого запуска очищаются до запуска тестов.
+CI использует отдельный каталог `/tmp/smartcookbook-audit/backend-coverage`.
+
 ### Локальный запуск
 
 Из Git Bash или Linux/macOS:
@@ -188,6 +224,130 @@ bash scripts/ci/backend.sh
 покрытия строк и ветвей со счётчиками и указание на артефакт
 `backend-coverage`.
 
+## Покрытие Frontend
+
+### Контракт: скрипт `test:coverage`
+
+Проект Frontend подключает сбор покрытия явно — объявляет скрипт
+`test:coverage` в своём `package.json`:
+
+```json
+{
+  "scripts": {
+    "test:coverage": "vitest run --coverage"
+  }
+}
+```
+
+Правила `scripts/ci/frontend.sh`:
+
+- если `test:coverage` объявлен, запускается только он; обычный `test` рядом с
+  ним не выполняется;
+- если `test:coverage` нет, но есть `test`, выполняется обычный `test`, а в
+  результатах и Summary фиксируется
+  `Coverage: Not Configured — package.json does not define test:coverage.`;
+- если нет ни `test`, ни `test:coverage`, обе проверки получают
+  `Not Configured` (тесты не запускаются, покрытие не формируется);
+- если `test:coverage` завершился с ненулевым кодом, фиксируется
+  `test:coverage: Failed` и `Coverage: Failed`, а job становится красным;
+- если `test:coverage` завершился успешно, но не создал обязательные файлы
+  покрытия, это тоже `Coverage: Failed` (а не `Passed` и не `0%`);
+- скрипт не устанавливает зависимости в проект, где нет `test:coverage`, и не
+  создаёт фиктивные отчёты.
+
+Контракт не привязан к одному package manager: поддерживаются npm, Yarn Classic,
+Yarn Modern (в том числе через Corepack) и pnpm; команда запускается тем же
+менеджером, которым проект устанавливает зависимости.
+
+### Рекомендуемая настройка Vitest
+
+Для Vite-проектов рекомендуется Vitest с провайдером `v8`. Версия
+`@vitest/coverage-v8` должна совпадать с версией `vitest` (например, обе
+`4.1.12`):
+
+```json
+{
+  "devDependencies": {
+    "vitest": "4.1.12",
+    "@vitest/coverage-v8": "4.1.12"
+  },
+  "scripts": {
+    "test:coverage": "vitest run --coverage"
+  }
+}
+```
+
+```ts
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    coverage: {
+      provider: "v8",
+      reportsDirectory: "coverage",
+      reporter: ["text", "text-summary", "html", "json-summary"],
+    },
+  },
+});
+```
+
+`reportsDirectory: "coverage"` обязателен: скрипт читает отчёты именно из
+`coverage/` в каталоге проекта.
+
+### Файлы отчёта и каталог сбора
+
+После успешного `test:coverage` обязательны:
+
+- `coverage/index.html` — HTML-отчёт Vitest (открывается в браузере);
+- `coverage/coverage-summary.json` — машиночитаемая сводка, из которой берутся
+  проценты и счётчики строк и ветвлений.
+
+Дополнительные файлы (`lcov.info`, другие HTML-файлы отчёта) сохраняются, если
+их создал инструмент, но не требуются. Проценты в Summary берутся из
+`coverage-summary.json`; если ветвления в отчёте отсутствуют, они показываются
+как `n/a` без счётчиков, а не как `0%`.
+
+Отчёты копируются в отдельный каталог `AUDIT_FRONTEND_COVERAGE_DIR` (в CI —
+`/tmp/smartcookbook-audit/frontend-coverage`), а не остаются в рабочем дереве.
+Для нескольких независимых Frontend-проектов каждый получает собственную
+поддиректорию `projects/project-01/`, `projects/project-02/` и т. п., поэтому
+отчёты не перезаписывают друг друга. Перед запуском очищается только эта
+поддиректория и устаревший `coverage/` самих проектов.
+
+### Где скачать артефакт `frontend-coverage`
+
+1. Откройте запуск workflow во вкладке **Actions**.
+2. В разделе **Artifacts** скачайте `frontend-coverage` (если ни один проект не
+   сформировал отчёт, пустой каталог сбора удаляется, а артефакт не создаётся:
+   `if-no-files-found: ignore`).
+3. Распакуйте архив и откройте `projects/project-01/index.html` (или
+   `project-02/index.html` для второго проекта) в браузере. В каталоге проекта
+   также лежат `coverage-summary.json`, `lcov.info` (если создан) и
+   дополнительные HTML-файлы отчёта.
+4. Рядом доступен `frontend-check-logs` с логами install/lint/test и шагов
+   покрытия.
+
+В Summary job для каждого проекта выводятся имя (корень проекта), покрытие
+строк и счётчики `покрыто/всего`, покрытие ветвлений и счётчики (если доступны),
+а также имя артефакта `frontend-coverage`. Артефакты хранятся 14 дней.
+
+### `Not Configured` и ошибки
+
+`Coverage: Not Configured — package.json does not define test:coverage.` —
+проект не подключил покрытие: скрипт `test:coverage` отсутствует в
+`package.json`, отчёт не ожидался, job не падает.
+
+`Coverage: Failed` — покрытие было настроено, но получить отчёт не удалось:
+`test:coverage` упал, не создал `coverage/index.html` или
+`coverage/coverage-summary.json`, JSON не разобрался, либо каталог
+`AUDIT_FRONTEND_COVERAGE_DIR` небезопасен. В этом случае job завершается с
+ненулевым кодом, а Summary объясняет причину.
+
+Если Frontend-проектов в репозитории нет (нет `package.json`), job `frontend`
+пропускается через динамическое обнаружение в `detect`, а `frontend-coverage` не
+создаётся.
+
 ## Регрессионные тесты скриптов
 
 ```bash
@@ -197,5 +357,8 @@ bash scripts/ci/tests/run-tests.sh
 Тесты работают на временных Git-фикстурах и подменённых `dotnet`/`npm`/`yarn`/
 `pnpm`/`sqlfluff`, не требуют сети и не изменяют реальный репозиторий. Они
 проверяют обнаружение стеков, SQLFluff-обнаружение и пропуск без SQL, генерацию
-Cobertura/HTML, несколько тестовых проектов, отсутствие тестов и ошибки
-ReportGenerator.
+Cobertura/HTML, несколько тестовых проектов, отсутствие тестов, ошибки
+ReportGenerator, сценарии Frontend coverage (`test:coverage`, HTML/JSON Summary,
+мультипроектные поддиректории, ошибки и запись в Actions Summary) и безопасность
+каталогов покрытия Backend. Настоящий SQLFluff дополнительно проверяется
+интеграционным тестом `scripts/ci/tests/sqlfluff-integration.sh`.
