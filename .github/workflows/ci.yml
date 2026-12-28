@@ -155,6 +155,7 @@ jobs:
           name: backend-coverage
           path: /tmp/smartcookbook-audit/backend-coverage
           if-no-files-found: ignore
+          include-hidden-files: false
           retention-days: 14
 
   frontend:
@@ -214,6 +215,7 @@ jobs:
           name: frontend-coverage
           path: /tmp/smartcookbook-audit/frontend-coverage
           if-no-files-found: ignore
+          include-hidden-files: false
           retention-days: 14
 
   sql-lint:
