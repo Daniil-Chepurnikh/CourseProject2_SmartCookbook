@@ -522,6 +522,33 @@ require_dir_symlink() {
   return 1
 }
 
+# Creates a file symbolic link, falling back to PowerShell on Windows.
+make_file_symlink() {
+  local target=$1 link=$2
+  ln -s "$target" "$link" 2>/dev/null || true
+  if [ -L "$link" ]; then
+    return 0
+  fi
+  rm -rf -- "$link" 2>/dev/null || true
+  if command -v powershell.exe >/dev/null 2>&1 &&
+    command -v cygpath >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command \
+      "New-Item -ItemType SymbolicLink -Path '$(cygpath -w "$link")' -Target '$(cygpath -w "$target")' -Force | Out-Null" \
+      >/dev/null 2>&1 || true
+  fi
+  [ -L "$link" ]
+}
+
+# Requires a file symbolic link; skips the scenario with a clear message if
+# symlinks are unavailable on the platform.
+require_file_symlink() {
+  if make_file_symlink "$1" "$2"; then
+    return 0
+  fi
+  echo "  FAIL: symbolic links are unavailable on this platform; the scenario cannot be verified" >&2
+  return 1
+}
+
 # Prints the state of the known coverage outputs of a directory, so that a
 # test can prove a rejected path left them exactly as they were.
 coverage_output_state() {
@@ -1375,11 +1402,13 @@ test_frontend_coverage_directory_safety() {
 # tracked Git file, arbitrary user content, symbolic link and partial report
 # are handled safely and user data is never deleted on refusal.
 test_frontend_clear_coverage_output() {
-  # Extract only the clear_frontend_coverage_output definition, without running
-  # frontend.sh main().
+  # Extract clear_frontend_coverage_output and its helper coverage_dir_is_generated_only,
+  # without running frontend.sh main().
   local func="$TMP_ROOT/frontend-clear-func.sh"
   sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >"$func"
+  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >>"$func"
   # shellcheck disable=SC1090
   . "$func"
 
@@ -1514,15 +1543,374 @@ test_frontend_clear_coverage_output() {
   fi
 }
 
+# Tests clear_frontend_coverage_output with unsafe directory structures where
+# index.html, coverage-summary.json or src/ entries are directories, symlinks,
+# or contain dangling symlinks. Such structures must not be treated as
+# generated coverage reports.
+test_frontend_clear_coverage_output_unsafe_structures() {
+  # Extract clear_frontend_coverage_output and its helper, without running
+  # frontend.sh main().
+  local func="$TMP_ROOT/frontend-clear-func.sh"
+  sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >"$func"
+  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >>"$func"
+  # shellcheck disable=SC1090
+  . "$func"
+
+  # index.html is a directory containing user data.
+  new_case frontend_clear_index_html_is_dir
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage/index.html"
+  printf 'important-user-data
+' >"$CASE_DIR/coverage/index.html/important.txt"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real
+  cov_real=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with index.html as directory should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/index.html/important.txt" ] || {
+    echo "  FAIL: user data inside index.html directory was deleted" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/coverage/coverage-summary.json" ] || {
+    echo "  FAIL: coverage-summary.json was deleted" >&2
+    return 1
+  }
+
+  # coverage-summary.json is a symlink to a user file.
+  new_case frontend_clear_json_is_symlink
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage" "$CASE_DIR/victim"
+  printf 'keep
+' >"$CASE_DIR/victim/keep.txt"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  if require_file_symlink "$CASE_DIR/victim/keep.txt" "$CASE_DIR/coverage/coverage-summary.json"; then
+    local cov_real2
+    cov_real2=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+    printf '%s\n' "$cov_real2" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+    if clear_frontend_coverage_output "$CASE_DIR"; then
+      echo "  FAIL: coverage/ with coverage-summary.json as symlink should be refused" >&2
+      return 1
+    fi
+    [ -f "$CASE_DIR/victim/keep.txt" ] || {
+      echo "  FAIL: symlink target was modified" >&2
+      return 1
+    }
+  else
+    echo "  NOTE: symlinks unavailable, skipping json symlink scenario" >&2
+  fi
+
+  # Nested coverage/ directory inside coverage/.
+  new_case frontend_clear_nested_coverage_dir
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage/coverage"
+  printf 'nested-user-data
+' >"$CASE_DIR/coverage/coverage/data.txt"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real3
+  cov_real3=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real3" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with nested coverage/ directory should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/coverage/data.txt" ] || {
+    echo "  FAIL: nested coverage directory content was deleted" >&2
+    return 1
+  }
+
+  # src/personal.html/ is a directory inside src/.
+  new_case frontend_clear_src_html_is_dir
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage/src/personal.html"
+  printf 'private-data
+' >"$CASE_DIR/coverage/src/personal.html/secret.txt"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real4
+  cov_real4=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real4" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with src/*.html/ as directory should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/src/personal.html/secret.txt" ] || {
+    echo "  FAIL: user data inside src/personal.html/ was deleted" >&2
+    return 1
+  }
+
+  # Dangling symlink inside coverage/.
+  new_case frontend_clear_dangling_symlink
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  if make_file_symlink "$CASE_DIR/nonexistent-target" "$CASE_DIR/coverage/dangling-link" && [ -L "$CASE_DIR/coverage/dangling-link" ]; then
+    local cov_real5
+    cov_real5=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+    printf '%s\n' "$cov_real5" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+    if clear_frontend_coverage_output "$CASE_DIR"; then
+      echo "  FAIL: coverage/ with dangling symlink should be refused" >&2
+      return 1
+    fi
+    [ -L "$CASE_DIR/coverage/dangling-link" ] || {
+      echo "  FAIL: dangling symlink was removed" >&2
+      return 1
+    }
+  else
+    echo "  NOTE: symlinks unavailable, skipping dangling symlink scenario" >&2
+  fi
+  cov_real5=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real5" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with dangling symlink should be refused" >&2
+    return 1
+  fi
+  [ -L "$CASE_DIR/coverage/dangling-link" ] || {
+    echo "  FAIL: dangling symlink was removed" >&2
+    return 1
+  }
+
+  # Valid marker + standard report files + extra user-data.txt -> refuse.
+  new_case frontend_clear_marker_with_user_data
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  printf 'user data
+' >"$CASE_DIR/coverage/user-data.txt"
+  local cov_real6
+  cov_real6=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real6" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with valid marker + user-data.txt should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/user-data.txt" ] || {
+    echo "  FAIL: user-data.txt was deleted despite valid marker" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/coverage/index.html" ] || {
+    echo "  FAIL: index.html was deleted" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/coverage/coverage-summary.json" ] || {
+    echo "  FAIL: coverage-summary.json was deleted" >&2
+    return 1
+  }
+}
+
+# Tests prepare_frontend_coverage(): projects/ cleanup must not delete user data.
+test_frontend_prepare_projects_safety() {
+  # Extract prepare_frontend_coverage (lib.sh is already sourced globally).
+  local func="$TMP_ROOT/frontend-prepare-func.sh"
+  sed -n '/^prepare_frontend_coverage() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >"$func"
+  # shellcheck disable=SC1090
+  . "$func"
+
+  # User-data.txt inside projects/ must be preserved.
+  new_case frontend_prepare_projects_user_data
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage/projects"
+  local root_real proj_real
+  root_real=$(cd -- "$CASE_DIR/.audit/frontend-coverage" && pwd -P) || return 1
+  proj_real=$(cd -- "$CASE_DIR/.audit/frontend-coverage/projects" && pwd -P) || return 1
+  printf '%s\n' "$root_real" >"$CASE_DIR/.audit/frontend-coverage/$OUTPUT_MARKER_NAME"
+  printf '%s\n' "$proj_real" >"$CASE_DIR/.audit/frontend-coverage/projects/$OUTPUT_MARKER_NAME"
+  printf 'user data
+' >"$CASE_DIR/.audit/frontend-coverage/projects/user-data.txt"
+  if ! prepare_frontend_coverage; then
+    echo "  FAIL: prepare_frontend_coverage should accept marked projects dir" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/.audit/frontend-coverage/projects/user-data.txt" ] || {
+    echo "  FAIL: user-data.txt inside projects/ was deleted" >&2
+    return 1
+  }
+
+  # Correctly marked projects/ directory with project-* subdirs: subdirs are cleaned.
+  new_case frontend_prepare_projects_marked_clean
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage2"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage2/projects/project-01"
+  local root_real2 proj_real2
+  root_real2=$(cd -- "$CASE_DIR/.audit/frontend-coverage2" && pwd -P) || return 1
+  proj_real2=$(cd -- "$CASE_DIR/.audit/frontend-coverage2/projects" && pwd -P) || return 1
+  printf '%s\n' "$root_real2" >"$CASE_DIR/.audit/frontend-coverage2/$OUTPUT_MARKER_NAME"
+  printf '%s\n' "$proj_real2" >"$CASE_DIR/.audit/frontend-coverage2/projects/$OUTPUT_MARKER_NAME"
+  printf 'old artifact
+' >"$CASE_DIR/.audit/frontend-coverage2/projects/project-01/old.html"
+  if ! prepare_frontend_coverage; then
+    echo "  FAIL: prepare_frontend_coverage should clean marked projects" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/.audit/frontend-coverage2/projects/project-01" ]; then
+    echo "  FAIL: project-01 was not cleaned" >&2
+    return 1
+  fi
+
+  # projects/ with wrong marker: refused.
+  new_case frontend_prepare_projects_wrong_marker
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage3"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage3/projects"
+  local root_real3
+  root_real3=$(cd -- "$CASE_DIR/.audit/frontend-coverage3" && pwd -P) || return 1
+  printf '%s\n' "$root_real3" >"$CASE_DIR/.audit/frontend-coverage3/$OUTPUT_MARKER_NAME"
+  printf 'not-a-real-path
+' >"$CASE_DIR/.audit/frontend-coverage3/projects/$OUTPUT_MARKER_NAME"
+  if prepare_frontend_coverage; then
+    echo "  FAIL: projects/ with wrong marker should be refused" >&2
+    return 1
+  fi
+
+  # projects/ with marker symlink: refused.
+  new_case frontend_prepare_projects_marker_symlink
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage4"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage4/projects" "$CASE_DIR/victim-proj"
+  local root_real4
+  root_real4=$(cd -- "$CASE_DIR/.audit/frontend-coverage4" && pwd -P) || return 1
+  printf '%s\n' "$root_real4" >"$CASE_DIR/.audit/frontend-coverage4/$OUTPUT_MARKER_NAME"
+  printf 'keep
+' >"$CASE_DIR/victim-proj/keep.txt"
+  if require_file_symlink "$CASE_DIR/victim-proj/keep.txt" "$CASE_DIR/.audit/frontend-coverage4/projects/$OUTPUT_MARKER_NAME"; then
+    if prepare_frontend_coverage; then
+      echo "  FAIL: projects/ with marker symlink should be refused" >&2
+      return 1
+    fi
+    [ -f "$CASE_DIR/victim-proj/keep.txt" ] || {
+      echo "  FAIL: symlink target modified" >&2
+      return 1
+    }
+  else
+    echo "  NOTE: symlinks unavailable, skipping marker symlink scenario" >&2
+  fi
+
+  # projects/ with unknown file entry: file is preserved, run succeeds.
+  new_case frontend_prepare_projects_unknown_file
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage5"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage5/projects"
+  local root_real5 proj_real5
+  root_real5=$(cd -- "$CASE_DIR/.audit/frontend-coverage5" && pwd -P) || return 1
+  proj_real5=$(cd -- "$CASE_DIR/.audit/frontend-coverage5/projects" && pwd -P) || return 1
+  printf '%s\n' "$root_real5" >"$CASE_DIR/.audit/frontend-coverage5/$OUTPUT_MARKER_NAME"
+  printf '%s\n' "$proj_real5" >"$CASE_DIR/.audit/frontend-coverage5/projects/$OUTPUT_MARKER_NAME"
+  printf 'unknown
+' >"$CASE_DIR/.audit/frontend-coverage5/projects/random-file.txt"
+  if ! prepare_frontend_coverage; then
+    echo "  FAIL: projects/ with unknown file should be accepted (file preserved)" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/.audit/frontend-coverage5/projects/random-file.txt" ] || {
+    echo "  FAIL: unknown file in projects/ was deleted" >&2
+    return 1
+  }
+
+  # Repeat run: accepted.
+  new_case frontend_prepare_projects_repeat
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  export AUDIT_LOG_DIR="$CASE_DIR/.audit/logs"
+  export AUDIT_FRONTEND_COVERAGE_DIR="$CASE_DIR/.audit/frontend-coverage6"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/.audit/frontend-coverage6/projects"
+  local root_real6 proj_real6
+  root_real6=$(cd -- "$CASE_DIR/.audit/frontend-coverage6" && pwd -P) || return 1
+  proj_real6=$(cd -- "$CASE_DIR/.audit/frontend-coverage6/projects" && pwd -P) || return 1
+  printf '%s\n' "$root_real6" >"$CASE_DIR/.audit/frontend-coverage6/$OUTPUT_MARKER_NAME"
+  printf '%s\n' "$proj_real6" >"$CASE_DIR/.audit/frontend-coverage6/projects/$OUTPUT_MARKER_NAME"
+  if ! prepare_frontend_coverage; then
+    echo "  FAIL: first prepare_frontend_coverage run should succeed" >&2
+    return 1
+  fi
+  if ! prepare_frontend_coverage; then
+    echo "  FAIL: repeated prepare_frontend_coverage run should succeed" >&2
+    return 1
+  fi
+}
+
+# Tests audit_cleanup_owned_dir(): dangling symlink in directory must prevent cleanup.
+test_audit_cleanup_dangling_symlink() {
+  local func="$TMP_ROOT/audit-cleanup-func.sh"
+  sed -n '/^audit_cleanup_owned_dir() {/,/^}/p' \
+    "$SCRIPTS_DIR/lib.sh" >"$func"
+  # shellcheck disable=SC1090
+  . "$func"
+
+  new_case audit_cleanup_dangling
+  local cleanup_dir="$CASE_DIR/cleanup-dir"
+  mkdir -p "$cleanup_dir"
+  local dir_real
+  dir_real=$(cd -- "$cleanup_dir" && pwd -P) || return 1
+  printf '%s\n' "$dir_real" >"$cleanup_dir/$OUTPUT_MARKER_NAME"
+  # Create a dangling symlink inside the directory.
+  if make_file_symlink "$CASE_DIR/nonexistent-target" "$cleanup_dir/dangling-link"; then
+    if audit_cleanup_owned_dir "$cleanup_dir"; then
+      echo "  FAIL: cleanup with dangling symlink should be refused" >&2
+      return 1
+    fi
+    [ -d "$cleanup_dir" ] || {
+      echo "  FAIL: cleanup directory was removed despite dangling symlink" >&2
+      return 1
+    }
+    [ -f "$cleanup_dir/$OUTPUT_MARKER_NAME" ] || {
+      echo "  FAIL: marker was removed despite dangling symlink" >&2
+      return 1
+    }
+    [ -L "$cleanup_dir/dangling-link" ] || {
+      echo "  FAIL: dangling symlink was removed" >&2
+      return 1
+    }
+  else
+    echo "  NOTE: symlinks unavailable, skipping dangling symlink scenario" >&2
+  fi
+}
+
 # Tests clear_frontend_coverage_output with ownership marker requirements:
 # a foreign coverage/ with report files but no marker is never deleted;
 # a valid marker allows deletion; wrong/symlink/directory markers are refused.
 test_frontend_clear_coverage_output_marker() {
-  # Extract clear_frontend_coverage_output (lib.sh is already sourced globally
-  # for audit_dir_is_owned / audit_output_marker).
+  # Extract clear_frontend_coverage_output and its helper coverage_dir_is_generated_only,
+  # without running frontend.sh main().
   local func="$TMP_ROOT/frontend-clear-func.sh"
   sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >"$func"
+  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >>"$func"
   # shellcheck disable=SC1090
   . "$func"
 
@@ -2551,6 +2939,9 @@ run_test test_frontend_coverage_validation_and_errors
 run_test test_frontend_coverage_directory_safety
 run_test test_frontend_clear_coverage_output
 run_test test_frontend_clear_coverage_output_marker
+run_test test_frontend_clear_coverage_output_unsafe_structures
+run_test test_frontend_prepare_projects_safety
+run_test test_audit_cleanup_dangling_symlink
 run_test test_frontend_coverage_multi_project_no_overwrite
 run_test test_backend_coverage_directory_safety
 run_test test_prepare_safe_output_dir_path_symlinks

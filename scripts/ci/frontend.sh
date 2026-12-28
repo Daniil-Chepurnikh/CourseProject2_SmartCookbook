@@ -48,7 +48,40 @@ prepare_frontend_coverage() {
     echo "error: refusing to clean unsafe projects path in AUDIT_FRONTEND_COVERAGE_DIR: $resolved/projects" >&2
     return 1
   fi
-  rm -rf -- "$resolved/projects" || return 1
+  # Mark projects/ as CI-owned if it does not exist yet; verify an existing
+  # directory carries a valid marker before touching its contents.
+  if [ -d "$resolved/projects" ] && ! audit_dir_is_owned "$resolved/projects"; then
+    echo "error: projects directory exists without CI ownership marker: $resolved/projects" >&2
+    return 1
+  fi
+  if [ ! -d "$resolved/projects" ]; then
+    mkdir -p -- "$resolved/projects" || return 1
+    audit_mark_output_dir "$resolved/projects" >/dev/null 2>&1 || true
+  fi
+  # Clean only known CI artifact subdirectories inside projects/.
+  local entry name
+  for entry in "$resolved/projects"/* "$resolved/projects"/.*; do
+    # Dangling symlink counts as unknown content.
+    if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+      echo "error: refusing to clean unsafe projects entry: $entry" >&2
+      return 1
+    fi
+    [ -e "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
+      project-*)
+        if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+          echo "error: refusing to clean unsafe projects entry: $entry" >&2
+          return 1
+        fi
+        rm -rf -- "$entry" || return 1
+        ;;
+      *)
+        # Unknown entries are preserved: they are not CI artifacts.
+        ;;
+    esac
+  done
   AUDIT_FRONTEND_COVERAGE_DIR=$resolved
   export AUDIT_FRONTEND_COVERAGE_DIR
 }
@@ -66,10 +99,9 @@ record_scripts_not_verified() {
 # Removes stale coverage output of the current project before test:coverage
 # runs, so results left from an earlier run can never be mistaken for fresh
 # coverage. A directory is removed only when CI can prove it owns it (valid
-# ownership marker) or when it contains exclusively generated coverage
-# artifacts that test:coverage is about to regenerate. An existing directory
-# with user data or unknown content is never deleted. Tracked Git files and
-# symbolic links are never removed.
+# ownership marker whose content matches the canonical path) AND every entry
+# inside is a known generated coverage artifact or the marker itself. Unknown
+# files, directories and symlinks are never deleted.
 clear_frontend_coverage_output() {
   local root=$1
   local dir=$root/coverage
@@ -82,64 +114,91 @@ clear_frontend_coverage_output() {
       echo "error: coverage output path is not a directory: $dir" >&2
       return 1
     fi
-    # Never delete files that Git tracks from the coverage directory: they are
-    # user or project files, not generated coverage output.
+    # Never delete files that Git tracks from the coverage directory.
     if git -C "$AUDIT_REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
       [ -n "$(git -C "$AUDIT_REPO_ROOT" ls-files -- "$dir" 2>/dev/null)" ]; then
       echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
       return 1
     fi
-    # Remove a directory CI itself created (valid ownership marker whose
-    # content matches the canonical path).
-    if audit_dir_is_owned "$dir"; then
-      rm -rf -- "$dir" || return 1
+    # Remove only if CI owns it and all contents are known generated artifacts.
+    if audit_dir_is_owned "$dir" && coverage_dir_is_generated_only "$dir"; then
+      local entry name
+      for entry in "$dir"/* "$dir"/.*; do
+        [ -e "$entry" ] || continue
+        name=$(basename -- "$entry")
+        case $name in
+          .|..|"$AUDIT_OUTPUT_MARKER_NAME"|index.html|coverage-summary.json|lcov.info)
+            rm -rf -- "$entry" || return 1
+            ;;
+          src)
+            rm -rf -- "$entry" || return 1
+            ;;
+          *)
+            echo "error: refusing to delete unknown content in coverage directory: $entry" >&2
+            return 1
+            ;;
+        esac
+      done
+      rmdir -- "$dir" || return 1
       return 0
     fi
-    # Remove a directory that contains exclusively generated coverage
-    # artifacts, which test:coverage will regenerate anyway. Anything else
-    # (foreign files, user data) is treated as unknown content and left alone.
-    if coverage_dir_is_generated_only "$dir"; then
-      rm -rf -- "$dir" || return 1
-      return 0
-    fi
-    echo "error: refusing to delete coverage directory without CI ownership marker: $dir" >&2
+    echo "error: refusing to delete coverage directory without CI ownership marker or with unknown content: $dir" >&2
     return 1
   fi
   return 0
 }
 
-# True when $1 contains exclusively generated coverage artifacts (HTML report,
-# machine-readable summary, lcov.info and optional coverage/src HTML files)
-# and nothing else. Such a directory is safe to remove because test:coverage
-# regenerates it from scratch. Both the HTML report and the machine-readable
-# summary must be present; a partial report is ambiguous and is left untouched.
+# True when $1 contains exclusively generated coverage artifacts:
+# index.html, coverage-summary.json, optional lcov.info as regular files;
+# optional src/ as a regular directory containing only regular .html files;
+# plus the CI ownership marker. Anything else (directories, symlinks,
+# dangling symlinks, unknown files) causes refusal.
 coverage_dir_is_generated_only() {
   local dir=$1 entry name has_html=0 has_json=0
   for entry in "$dir"/* "$dir"/.*; do
+    # Dangling symlink: exists as a link but target missing -> unknown content.
+    if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+      return 1
+    fi
     [ -e "$entry" ] || continue
     name=$(basename -- "$entry")
     case $name in
-      .|..|index.html|coverage-summary.json|lcov.info|coverage) ;;
-      *)
-        if [ -d "$entry" ]; then
-          if [ "$name" != "src" ]; then
-            return 1
-          fi
-          local sub
-          for sub in "$entry"/* "$entry"/.*; do
-            [ -e "$sub" ] || continue
-            case $(basename -- "$sub") in
-              .|..|*.html) ;;
-              *) return 1 ;;
-            esac
-          done
-        else
+      .|..|"$AUDIT_OUTPUT_MARKER_NAME")
+        ;;
+      index.html|coverage-summary.json|lcov.info)
+        if [ -L "$entry" ] || [ ! -f "$entry" ]; then
           return 1
         fi
+        [ "$name" = "index.html" ] && has_html=1
+        [ "$name" = "coverage-summary.json" ] && has_json=1
         ;;
+      coverage)
+        # Nested coverage/ directory is not a recognised CI artifact.
+        return 1
+        ;;
+      src)
+        if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+          return 1
+        fi
+        local sub
+        for sub in "$entry"/* "$entry"/.*; do
+          if [ -L "$sub" ] && [ ! -e "$sub" ]; then
+            return 1
+          fi
+          [ -e "$sub" ] || continue
+          case $(basename -- "$sub") in
+            .|..) ;;
+            *.html)
+              if [ -L "$sub" ] || [ ! -f "$sub" ]; then
+                return 1
+              fi
+              ;;
+            *) return 1 ;;
+          esac
+        done
+        ;;
+      *) return 1 ;;
     esac
-    [ "$name" = "index.html" ] && has_html=1
-    [ "$name" = "coverage-summary.json" ] && has_json=1
   done
   [ "$has_html" -eq 1 ] && [ "$has_json" -eq 1 ]
 }

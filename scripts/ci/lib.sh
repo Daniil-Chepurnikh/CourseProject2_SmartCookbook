@@ -843,9 +843,12 @@ audit_cleanup_owned_dir() {
       echo "error: output directory marker belongs to a different directory: $marker" >&2
       return 1
     fi
-    # Only remove the marker when the directory contains nothing but the
-    # marker itself. Foreign files must never be exposed by removing it.
     for entry in "$dir"/* "$dir"/.*; do
+      # Dangling symlink counts as unknown content.
+      if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+        echo "error: refusing to remove marker: dangling symlink in directory: $entry" >&2
+        return 1
+      fi
       [ -e "$entry" ] || continue
       case $(basename -- "$entry") in
         .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
@@ -858,7 +861,7 @@ audit_cleanup_owned_dir() {
     fi
     rm -f -- "$marker" || return 1
   fi
-  rmdir -- "$dir" 2>/dev/null || true
+  rmdir -- "$dir" || return 1
 }
 
 # Prints the first path component of $1 that is a symbolic link, if any. Only
