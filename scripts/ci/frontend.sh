@@ -105,6 +105,7 @@ record_scripts_not_verified() {
 clear_frontend_coverage_output() {
   local root=$1
   local dir=$root/coverage
+  echo "DEBUG_CCO: dir=$dir exists=$([ -e "$dir" ] && echo yes || echo no) is_link=$([ -L "$dir" ] && echo yes || echo no)" >&2
   if [ -L "$dir" ]; then
     echo "error: refusing to clean symbolic link coverage directory: $dir" >&2
     return 1
