@@ -800,8 +800,11 @@ audit_dir_is_owned() {
 # unknown origin is never silently replaced. When the marker already matches,
 # the call is idempotent and repeated runs keep working.
 audit_mark_output_dir() {
-  local dir=$1 marker content
-  marker=$(audit_output_marker "$dir")
+  local dir=$1 marker content real
+  if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
+    return 1
+  fi
+  marker=$(audit_output_marker "$real")
   if [ -e "$marker" ]; then
     if [ -L "$marker" ] || [ ! -f "$marker" ]; then
       echo "error: cannot use unsafe output directory marker: $marker" >&2
@@ -809,13 +812,13 @@ audit_mark_output_dir() {
     fi
     content=$(cat -- "$marker" 2>/dev/null) || return 1
     content=${content%$'\n'}
-    if [ "$content" != "$dir" ]; then
+    if [ "$content" != "$real" ]; then
       echo "error: output directory marker exists for a different directory: $marker" >&2
       return 1
     fi
     return 0
   fi
-  printf '%s\n' "$dir" >"$marker" || return 1
+  printf '%s\n' "$real" >"$marker" || return 1
 }
 
 # Removes the ownership marker from $1 if it belongs to this directory (marker
