@@ -65,9 +65,11 @@ record_scripts_not_verified() {
 
 # Removes stale coverage output of the current project before test:coverage
 # runs, so results left from an earlier run can never be mistaken for fresh
-# coverage. Only a directory that CI itself created (valid ownership marker)
-# is removed: an existing directory without a valid marker may hold user data
-# and is never deleted. Tracked Git files and symbolic links are never removed.
+# coverage. A directory is removed only when CI can prove it owns it (valid
+# ownership marker) or when it contains exclusively generated coverage
+# artifacts that test:coverage is about to regenerate. An existing directory
+# with user data or unknown content is never deleted. Tracked Git files and
+# symbolic links are never removed.
 clear_frontend_coverage_output() {
   local root=$1
   local dir=$root/coverage
@@ -87,16 +89,59 @@ clear_frontend_coverage_output() {
       echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
       return 1
     fi
-    # Only remove a directory that CI itself created: it must carry a valid
-    # ownership marker whose content matches the canonical path. A directory
-    # with report files but no marker is treated as unknown user content.
-    if ! audit_dir_is_owned "$dir"; then
-      echo "error: refusing to delete coverage directory without CI ownership marker: $dir" >&2
-      return 1
+    # Remove a directory CI itself created (valid ownership marker whose
+    # content matches the canonical path).
+    if audit_dir_is_owned "$dir"; then
+      rm -rf -- "$dir" || return 1
+      return 0
     fi
-    rm -rf -- "$dir" || return 1
+    # Remove a directory that contains exclusively generated coverage
+    # artifacts, which test:coverage will regenerate anyway. Anything else
+    # (foreign files, user data) is treated as unknown content and left alone.
+    if coverage_dir_is_generated_only "$dir"; then
+      rm -rf -- "$dir" || return 1
+      return 0
+    fi
+    echo "error: refusing to delete coverage directory without CI ownership marker: $dir" >&2
+    return 1
   fi
   return 0
+}
+
+# True when $1 contains exclusively generated coverage artifacts (HTML report,
+# machine-readable summary, lcov.info and optional coverage/src HTML files)
+# and nothing else. Such a directory is safe to remove because test:coverage
+# regenerates it from scratch. Both the HTML report and the machine-readable
+# summary must be present; a partial report is ambiguous and is left untouched.
+coverage_dir_is_generated_only() {
+  local dir=$1 entry name has_html=0 has_json=0
+  for entry in "$dir"/* "$dir"/.*; do
+    [ -e "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      .|..|index.html|coverage-summary.json|lcov.info|coverage) ;;
+      *)
+        if [ -d "$entry" ]; then
+          if [ "$name" != "src" ]; then
+            return 1
+          fi
+          local sub
+          for sub in "$entry"/* "$entry"/.*; do
+            [ -e "$sub" ] || continue
+            case $(basename -- "$sub") in
+              .|..|*.html) ;;
+              *) return 1 ;;
+            esac
+          done
+        else
+          return 1
+        fi
+        ;;
+    esac
+    [ "$name" = "index.html" ] && has_html=1
+    [ "$name" = "coverage-summary.json" ] && has_json=1
+  done
+  [ "$has_html" -eq 1 ] && [ "$has_json" -eq 1 ]
 }
 
 # Reads the real coverage-summary.json produced by the project's coverage tool
