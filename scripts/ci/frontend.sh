@@ -110,6 +110,7 @@ clear_frontend_coverage_output() {
     return 1
   fi
   if [ -e "$dir" ]; then
+    echo "DEBUG_CCO: dir=$dir exists=yes is_link=no" >&2
     if [ ! -d "$dir" ]; then
       echo "error: coverage output path is not a directory: $dir" >&2
       return 1
@@ -123,6 +124,7 @@ clear_frontend_coverage_output() {
     # CI-owned directory: validate all entries before deleting anything.
     # Preserve unknown content; clean only known generated artifacts + marker.
     if audit_dir_is_owned "$dir"; then
+      echo "DEBUG_CCO: dir=$dir owned=yes" >&2
       local entry name
       # Validation pass.
       for entry in "$dir"/* "$dir"/.*; do
