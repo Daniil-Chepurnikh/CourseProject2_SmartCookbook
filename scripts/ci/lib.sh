@@ -805,8 +805,15 @@ audit_mark_output_dir() {
     return 1
   fi
   marker=$(audit_output_marker "$real")
+  # Check -L before -e: a dangling symbolic link is not seen by -e, but it
+  # still exists as a path. Writing through it would create a file outside the
+  # directory, so any symbolic link marker is rejected even when it is broken.
+  if [ -L "$marker" ]; then
+    echo "error: cannot use symbolic link as output directory marker: $marker" >&2
+    return 1
+  fi
   if [ -e "$marker" ]; then
-    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+    if [ ! -f "$marker" ]; then
       echo "error: cannot use unsafe output directory marker: $marker" >&2
       return 1
     fi
@@ -818,7 +825,17 @@ audit_mark_output_dir() {
     fi
     return 0
   fi
-  printf '%s\n' "$real" >"$marker" || return 1
+  # Create the marker atomically with noclobber (O_CREAT|O_EXCL semantics in
+  # bash), so a path that appears between the checks above and the write can
+  # never be overwritten or followed. If another process created the valid
+  # marker concurrently, accept it; otherwise report the failure.
+  if ! ( set -C; printf '%s\n' "$real" >"$marker" ) 2>/dev/null; then
+    if audit_dir_is_owned "$real"; then
+      return 0
+    fi
+    echo "error: cannot create output directory marker without overwriting an existing path: $marker" >&2
+    return 1
+  fi
 }
 
 # Removes the ownership marker from $1 if it belongs to this directory (marker
@@ -829,7 +846,7 @@ audit_mark_output_dir() {
 audit_cleanup_owned_dir() {
   local dir=$1 marker content real entry count=0
   marker=$(audit_output_marker "$dir")
-  if [ -e "$marker" ]; then
+  if [ -L "$marker" ] || [ -e "$marker" ]; then
     if [ -L "$marker" ] || [ ! -f "$marker" ]; then
       echo "error: unsafe output directory marker: $marker" >&2
       return 1

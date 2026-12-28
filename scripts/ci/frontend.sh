@@ -65,11 +65,12 @@ prepare_frontend_coverage() {
     fi
   fi
   # Clean artifact directories from a previous run. A directory is never
-  # removed just because its name starts with project-: it must contain only
-  # known coverage report files (or the CI ownership marker), and every entry
-  # must be validated before anything is deleted. Unknown entries in projects/
-  # and unknown content inside project-* are preserved; refusing to clean an
-  # unsafe project directory stops the run with a clear diagnostic.
+  # removed just because its name starts with project- or because it contains
+  # familiar report files: it must carry a valid CI ownership marker, and every
+  # entry must be validated against its manifest (or the fixed reporter file
+  # list) before anything is deleted. Unknown entries in projects/ and unknown
+  # content inside project-* are preserved; refusing to clean a directory that
+  # is not proven CI-owned stops the run with a clear diagnostic.
   local entry name
   for entry in "$resolved/projects"/* "$resolved/projects"/.*; do
     # Symlinks, including dangling ones, are never safe to follow or delete.
@@ -86,22 +87,16 @@ prepare_frontend_coverage() {
           echo "error: refusing to clean non-directory projects entry: $entry" >&2
           return 1
         fi
-        if audit_dir_is_owned "$entry"; then
-          if ! coverage_report_dir_has_only_known_entries "$entry" 1; then
-            echo "error: refusing to clean CI-owned project directory with unknown or unsafe content: $entry" >&2
-            return 1
-          fi
-          if ! rm -rf -- "$entry"; then
-            echo "error: cannot remove stale project directory: $entry" >&2
-            return 1
-          fi
-        elif coverage_dir_is_all_known_artifacts "$entry"; then
-          if ! rm -rf -- "$entry"; then
-            echo "error: cannot remove stale project directory: $entry" >&2
-            return 1
-          fi
-        else
-          echo "error: refusing to clean project directory without proof of ownership or with unknown content: $entry" >&2
+        if ! audit_dir_is_owned "$entry"; then
+          echo "error: refusing to clean project directory without a valid CI ownership marker: $entry" >&2
+          return 1
+        fi
+        if ! coverage_report_dir_has_only_known_entries "$entry" 1; then
+          echo "error: refusing to clean CI-owned project directory with unknown or unsafe content: $entry" >&2
+          return 1
+        fi
+        if ! rm -rf -- "$entry"; then
+          echo "error: cannot remove stale project directory: $entry" >&2
           return 1
         fi
         ;;
@@ -124,16 +119,81 @@ record_scripts_not_verified() {
   fi
 }
 
-# Recursively validates that a coverage report directory contains only known
-# report entries. Root-level regular files may be the required report files,
-# the static assets emitted by the Istanbul HTML reporter, or HTML report pages.
-# Subdirectories (for example src/) may contain only regular .html report pages
-# and further such directories. Symlinks (including dangling ones), hidden
-# files, nested coverage directories, directories named like HTML files and any
-# unknown file are rejected. The ownership marker is allowed only at the root
-# and only when the caller permits it.
+# Hidden manifest recorded by collect_frontend_coverage() inside a copied
+# artifact directory (and temporarily inside a freshly generated report). It
+# pins the exact report file list, so later cleanup can detect a newly added
+# user file instead of trusting file extensions. Like the ownership marker it
+# starts with a dot and is excluded from uploaded artifacts by
+# include-hidden-files: false.
+FRONTEND_REPORT_MANIFEST_NAME=".smartcookbook-ci-manifest"
+
+# Fixed file names emitted by the Istanbul/Vitest HTML reporter.
+coverage_report_static_file_is_known() {
+  case $1 in
+    index.html|coverage-summary.json|lcov.info|base.css|block-navigation.js|favicon.png|prettify.css|prettify.js|sort-arrow-sprite.png|sorter.js)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Directory names that must never appear inside a coverage report.
+coverage_report_dir_name_is_forbidden() {
+  case $1 in
+    .*|coverage|*.html|coverage-summary.json|lcov.info|base.css|block-navigation.js|favicon.png|prettify.css|prettify.js|sort-arrow-sprite.png|sorter.js)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Strict validation for an owned report directory without a manifest: only the
+# fixed reporter files (and the ownership marker when permitted) at the root.
+# Arbitrary .html files are never accepted here: the extension alone does not
+# prove that a file was created by the coverage tool.
 coverage_report_tree_is_valid() {
-  local dir=$1 root=$2 allow_marker=$3 entry name
+  local dir=$1 root=${2:-$1} allow_marker=${3:-0} entry name
+  if [ -L "$dir" ] || [ ! -d "$dir" ] || [ "$dir" != "$root" ]; then
+    return 1
+  fi
+  for entry in "$dir"/* "$dir"/.*; do
+    if [ -L "$entry" ]; then
+      return 1
+    fi
+    [ -e "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      .|..) continue ;;
+    esac
+    if [ -d "$entry" ] || [ ! -f "$entry" ]; then
+      return 1
+    fi
+    case $name in
+      "$AUDIT_OUTPUT_MARKER_NAME")
+        if [ "$allow_marker" -ne 1 ]; then
+          return 1
+        fi
+        ;;
+      "$FRONTEND_REPORT_MANIFEST_NAME")
+        return 1
+        ;;
+      *)
+        coverage_report_static_file_is_known "$name" || return 1
+        ;;
+    esac
+  done
+  return 0
+}
+
+# Structural validation of a freshly generated report before its manifest is
+# recorded. HTML report pages (including nested source pages) are accepted only
+# at this collection step; write_coverage_manifest() then pins the exact list
+# of files, and all later ownership checks validate against that manifest.
+coverage_report_source_tree_is_valid() {
+  local dir=$1 root=$2 entry name
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    return 1
+  fi
   for entry in "$dir"/* "$dir"/.*; do
     if [ -L "$entry" ]; then
       return 1
@@ -144,41 +204,25 @@ coverage_report_tree_is_valid() {
       .|..) continue ;;
     esac
     if [ -d "$entry" ]; then
-      case $name in
-        .*|coverage|*.html|coverage-summary.json|lcov.info|base.css|block-navigation.js|favicon.png|prettify.css|prettify.js|sort-arrow-sprite.png|sorter.js)
-          return 1
-          ;;
-      esac
-      coverage_report_tree_is_valid "$entry" "$root" 0 || return 1
+      coverage_report_dir_name_is_forbidden "$name" && return 1
+      coverage_report_source_tree_is_valid "$entry" "$root" || return 1
     elif [ -f "$entry" ]; then
       if [ "$dir" = "$root" ]; then
         case $name in
-          "$AUDIT_OUTPUT_MARKER_NAME")
-            if [ "$allow_marker" -ne 1 ]; then
-              return 1
-            fi
-            ;;
-          .*|coverage)
-            return 1
-            ;;
-          index.html|coverage-summary.json|lcov.info|base.css|block-navigation.js|favicon.png|prettify.css|prettify.js|sort-arrow-sprite.png|sorter.js)
-            ;;
-          *.html)
-            ;;
+          "$AUDIT_OUTPUT_MARKER_NAME") ;;
+          "$FRONTEND_REPORT_MANIFEST_NAME") return 1 ;;
+          .*) return 1 ;;
           *)
-            return 1
+            coverage_report_static_file_is_known "$name" || {
+              case $name in *.html) ;; *) return 1 ;; esac
+            }
             ;;
         esac
       else
         case $name in
-          .*)
-            return 1
-            ;;
-          *.html)
-            ;;
-          *)
-            return 1
-            ;;
+          .*|coverage) return 1 ;;
+          *.html) ;;
+          *) return 1 ;;
         esac
       fi
     else
@@ -188,10 +232,197 @@ coverage_report_tree_is_valid() {
   return 0
 }
 
-coverage_report_dir_has_only_known_entries() {
-  local dir=$1 allow_marker=${2:-0}
+# Prints all regular report files below $1 as relative POSIX paths, skipping
+# the ownership marker and manifest only at the root. Symlinks (including
+# dangling links), non-regular files and names with newlines fail the scan.
+coverage_report_list_files() {
+  local dir=$1 prefix=${2:-} entry name rel
+  for entry in "$dir"/* "$dir"/.*; do
+    if [ -L "$entry" ]; then
+      return 1
+    fi
+    [ -e "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      .|..) continue ;;
+    esac
+    if [ -n "$prefix" ]; then
+      rel="$prefix/$name"
+    else
+      rel=$name
+    fi
+    case $rel in
+      *$'\n'*|*$'\r'*) return 1 ;;
+    esac
+    if [ -d "$entry" ]; then
+      coverage_report_list_files "$entry" "$rel" || return 1
+    elif [ -f "$entry" ]; then
+      if [ -z "$prefix" ]; then
+        case $name in
+          "$AUDIT_OUTPUT_MARKER_NAME"|"$FRONTEND_REPORT_MANIFEST_NAME") continue ;;
+        esac
+      fi
+      printf '%s\n' "$rel"
+    else
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Validates a single relative path line read from a coverage manifest.
+coverage_report_manifest_line_is_valid() {
+  local line=$1 component rest=$1
+  if [ -z "$line" ]; then
+    return 1
+  fi
+  case $line in
+    /*|*/|*//*|*\\*|*$'\r'*) return 1 ;;
+    .|./*|*/.|*/./*|..|../*|*/..|*/../*) return 1 ;;
+  esac
+  case $line in
+    "$AUDIT_OUTPUT_MARKER_NAME"|"$FRONTEND_REPORT_MANIFEST_NAME"|*/"$AUDIT_OUTPUT_MARKER_NAME"|*/"$FRONTEND_REPORT_MANIFEST_NAME")
+      return 1
+      ;;
+  esac
+  case $line in
+    .*|*/.*) return 1 ;;
+  esac
+  while [ -n "$rest" ]; do
+    case $rest in
+      */*)
+        component=${rest%%/*}
+        rest=${rest#*/}
+        ;;
+      *)
+        component=$rest
+        rest=""
+        ;;
+    esac
+    if [ -n "$rest" ]; then
+      coverage_report_dir_name_is_forbidden "$component" && return 1
+    else
+      case $component in
+        *.html) ;;
+        *)
+          case $line in */*) return 1 ;; esac
+          coverage_report_static_file_is_known "$component" || return 1
+          ;;
+      esac
+    fi
+  done
+  return 0
+}
+
+coverage_report_manifest_is_valid() {
+  local manifest=$1 line count=0
+  if [ -L "$manifest" ] || [ ! -f "$manifest" ] || [ ! -s "$manifest" ]; then
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    coverage_report_manifest_line_is_valid "$line" || return 1
+    count=$((count + 1))
+  done <"$manifest"
+  [ "$count" -gt 0 ]
+}
+
+coverage_report_dirs_match_manifest() {
+  local dir=$1 prefix=$2 manifest=$3 entry name rel
+  for entry in "$dir"/* "$dir"/.*; do
+    if [ -L "$entry" ]; then
+      return 1
+    fi
+    [ -e "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      .|..) continue ;;
+    esac
+    [ -d "$entry" ] || continue
+    coverage_report_dir_name_is_forbidden "$name" && return 1
+    if [ -n "$prefix" ]; then
+      rel="$prefix/$name"
+    else
+      rel=$name
+    fi
+    if ! awk -v p="$rel/" 'index($0, p) == 1 { found = 1 } END { exit !found }' "$manifest"; then
+      return 1
+    fi
+    coverage_report_dirs_match_manifest "$entry" "$rel" "$manifest" || return 1
+  done
+  return 0
+}
+
+coverage_report_manifest_matches_tree() {
+  local dir=$1 allow_marker=${2:-0} marker manifest actual expected
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then
     return 1
+  fi
+  marker="$dir/$AUDIT_OUTPUT_MARKER_NAME"
+  manifest="$dir/$FRONTEND_REPORT_MANIFEST_NAME"
+  if [ -L "$manifest" ] || [ ! -f "$manifest" ]; then
+    return 1
+  fi
+  coverage_report_manifest_is_valid "$manifest" || return 1
+  if [ -L "$marker" ] || [ -e "$marker" ]; then
+    [ "$allow_marker" -eq 1 ] || return 1
+    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+      return 1
+    fi
+  fi
+  if ! actual=$(coverage_report_list_files "$dir"); then
+    return 1
+  fi
+  [ -n "$actual" ] || return 1
+  if ! actual=$(printf '%s\n' "$actual" | LC_ALL=C sort); then
+    return 1
+  fi
+  if ! expected=$(LC_ALL=C sort -- "$manifest"); then
+    return 1
+  fi
+  [ "$actual" = "$expected" ] || return 1
+  coverage_report_dirs_match_manifest "$dir" "" "$manifest"
+}
+
+# Records the exact report file list in a hidden manifest inside $1. Refuses
+# to overwrite an existing path and fails on any scan/write error.
+write_coverage_manifest() {
+  local dir=$1
+  local manifest="$dir/$FRONTEND_REPORT_MANIFEST_NAME" files tmp
+  if [ -L "$manifest" ] || [ -e "$manifest" ]; then
+    return 1
+  fi
+  if ! files=$(coverage_report_list_files "$dir"); then
+    return 1
+  fi
+  [ -n "$files" ] || return 1
+  if ! tmp=$(mktemp "$dir/.manifest.XXXXXX" 2>/dev/null); then
+    return 1
+  fi
+  if ! printf '%s\n' "$files" | LC_ALL=C sort >"$tmp"; then
+    rm -f -- "$tmp" || return 1
+    return 1
+  fi
+  if [ ! -s "$tmp" ]; then
+    rm -f -- "$tmp" || return 1
+    return 1
+  fi
+  if ! ( set -C; cat -- "$tmp" >"$manifest" ) 2>/dev/null; then
+    rm -f -- "$tmp" || return 1
+    return 1
+  fi
+  rm -f -- "$tmp" || return 1
+  return 0
+}
+
+coverage_report_dir_has_only_known_entries() {
+  local dir=$1 allow_marker=${2:-0}
+  local manifest="$dir/$FRONTEND_REPORT_MANIFEST_NAME"
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    return 1
+  fi
+  if [ -L "$manifest" ] || [ -e "$manifest" ]; then
+    coverage_report_manifest_matches_tree "$dir" "$allow_marker" || return 1
+    return 0
   fi
   coverage_report_tree_is_valid "$dir" "$dir" "$allow_marker"
 }
@@ -200,14 +431,6 @@ coverage_report_dir_is_complete() {
   local dir=$1
   [ ! -L "$dir/index.html" ] && [ -f "$dir/index.html" ] &&
     [ ! -L "$dir/coverage-summary.json" ] && [ -f "$dir/coverage-summary.json" ]
-}
-
-# True when $1 contains exclusively known generated coverage artifacts and has
-# both required report files. The CI ownership marker is NOT allowed here.
-coverage_dir_is_all_known_artifacts() {
-  local dir=$1
-  coverage_report_dir_has_only_known_entries "$dir" 0 &&
-    coverage_report_dir_is_complete "$dir"
 }
 
 # Removes stale coverage output of the current project before test:coverage
@@ -334,6 +557,24 @@ collect_frontend_coverage() {
       "test:coverage did not create coverage directory: $source"
     return 1
   fi
+  if ! audit_dir_is_owned "$source"; then
+    record "$SECTION" "$label" "Failed" \
+      "refusing to collect coverage from a directory without a valid CI ownership marker: $source"
+    return 1
+  fi
+  if ! coverage_report_source_tree_is_valid "$source" "$source"; then
+    record "$SECTION" "$label" "Failed" \
+      "coverage directory contains unsupported or unsafe content: $source"
+    return 1
+  fi
+  # Record the exact generated file list before any validation can fail and
+  # leave the marked directory behind. Subsequent runs can then safely clean
+  # this directory using the manifest instead of guessing from extensions.
+  if ! write_coverage_manifest "$source"; then
+    record "$SECTION" "$label" "Failed" \
+      "cannot record coverage report manifest: $source"
+    return 1
+  fi
   if [ -L "$source/index.html" ] || [ ! -s "$source/index.html" ]; then
     record "$SECTION" "$label" "Failed" \
       "test:coverage did not produce HTML report: $source/index.html"
@@ -395,8 +636,11 @@ collect_frontend_coverage() {
       "cannot create coverage artifact directory: $dest_rel"
     return 1
   fi
-  # Copy every validated coverage artifact except the CI ownership marker, so
-  # the marker never ends up in the published artifact.
+  # Copy every validated report file except the CI service files. The
+  # destination receives its own hidden ownership marker and manifest so a
+  # later run can prove ownership and detect any newly added unknown file;
+  # both service files are excluded from uploaded artifacts by the workflow's
+  # include-hidden-files: false.
   for entry in "$source"/* "$source"/.*; do
     if [ -L "$entry" ]; then
       frontend_artifact_failed "$dest" "$dest_rel" "$label" \
@@ -406,7 +650,7 @@ collect_frontend_coverage() {
     [ -e "$entry" ] || continue
     name=$(basename -- "$entry")
     case $name in
-      .|..|"$AUDIT_OUTPUT_MARKER_NAME") continue ;;
+      .|..|"$AUDIT_OUTPUT_MARKER_NAME"|"$FRONTEND_REPORT_MANIFEST_NAME") continue ;;
     esac
     if ! cp -R -- "$entry" "$dest/" \
       2>>"$AUDIT_LOG_DIR/Frontend-coverage-copy.log"; then
@@ -418,6 +662,21 @@ collect_frontend_coverage() {
   if [ ! -s "$dest/index.html" ] || [ ! -s "$dest/coverage-summary.json" ]; then
     frontend_artifact_failed "$dest" "$dest_rel" "$label" \
       "copied coverage report is incomplete: $dest_rel"
+    return 1
+  fi
+  if ! write_coverage_manifest "$dest"; then
+    frontend_artifact_failed "$dest" "$dest_rel" "$label" \
+      "cannot record coverage artifact manifest: $dest_rel"
+    return 1
+  fi
+  if ! audit_mark_output_dir "$dest"; then
+    frontend_artifact_failed "$dest" "$dest_rel" "$label" \
+      "cannot mark coverage artifact directory as CI-owned: $dest_rel"
+    return 1
+  fi
+  if ! coverage_report_dir_has_only_known_entries "$dest" 1; then
+    frontend_artifact_failed "$dest" "$dest_rel" "$label" \
+      "copied coverage artifact failed verification: $dest_rel"
     return 1
   fi
 
