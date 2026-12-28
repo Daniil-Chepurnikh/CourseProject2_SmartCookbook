@@ -1,0 +1,16 @@
+[sqlfluff]
+dialect = postgres
+max_line_length = 100
+
+[sqlfluff:indentation]
+tab_space_size = 2
+indent_unit = space
+
+[sqlfluff:rules:references.consistent]
+single_table_references = unqualified
+
+[sqlfluff:rules:references.keywords]
+ignore_words = data, body, name
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = lower

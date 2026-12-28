@@ -758,3 +758,422 @@ frontend_pnpm_runner() {
   fi
   return 1
 }
+
+# ---------------------------------------------------------------------------
+# Safe output directories
+# ---------------------------------------------------------------------------
+
+# Ownership marker stored inside an output directory to prove that the
+# directory was created for these CI scripts. The marker content is the
+# canonical physical path of the directory, so a marker is bound to a specific
+# directory and cannot be reused for a different path. The marker is kept
+# inside the directory so that it disappears together with the directory: a
+# stale marker outside a deleted directory can never make a new foreign
+# directory look owned. Cleaning is only allowed for a directory that carries
+# a valid marker; an existing directory without it may hold user data and must
+# never be cleaned.
+AUDIT_OUTPUT_MARKER_NAME=".smartcookbook-ci-output"
+
+# Prints the ownership marker path inside a directory.
+audit_output_marker() {
+  printf '%s/%s\n' "$1" "$AUDIT_OUTPUT_MARKER_NAME"
+}
+
+# True when $1 is a directory these scripts created themselves.
+# The directory is owned only when it contains a regular (non-symlink, not a
+# directory) marker file whose content equals the canonical path of the
+# directory. An arbitrary file with the right name is not enough.
+audit_dir_is_owned() {
+  local dir=$1 marker content real
+  marker=$(audit_output_marker "$dir")
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  content=$(cat -- "$marker" 2>/dev/null) || return 1
+  content=${content%$'\n'}
+  if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
+    return 1
+  fi
+  [ "$content" = "$real" ]
+}
+
+# Creates the ownership marker for $1 (a canonical directory path). Refuses to
+# overwrite an existing marker whose content does not match $1, so a marker of
+# unknown origin is never silently replaced. When the marker already matches,
+# the call is idempotent and repeated runs keep working.
+audit_mark_output_dir() {
+  local dir=$1 marker content real
+  if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
+    return 1
+  fi
+  marker=$(audit_output_marker "$real")
+  # Check -L before -e: a dangling symbolic link is not seen by -e, but it
+  # still exists as a path. Writing through it would create a file outside the
+  # directory, so any symbolic link marker is rejected even when it is broken.
+  if [ -L "$marker" ]; then
+    echo "error: cannot use symbolic link as output directory marker: $marker" >&2
+    return 1
+  fi
+  if [ -e "$marker" ]; then
+    if [ ! -f "$marker" ]; then
+      echo "error: cannot use unsafe output directory marker: $marker" >&2
+      return 1
+    fi
+    content=$(cat -- "$marker" 2>/dev/null) || return 1
+    content=${content%$'\n'}
+    if [ "$content" != "$real" ]; then
+      echo "error: output directory marker exists for a different directory: $marker" >&2
+      return 1
+    fi
+    return 0
+  fi
+  # Create the marker atomically with noclobber (O_CREAT|O_EXCL semantics in
+  # bash), so a path that appears between the checks above and the write can
+  # never be overwritten or followed. If another process created the valid
+  # marker concurrently, accept it; otherwise report the failure.
+  if ! ( set -C; printf '%s\n' "$real" >"$marker" ) 2>/dev/null; then
+    if audit_dir_is_owned "$real"; then
+      return 0
+    fi
+    echo "error: cannot create output directory marker without overwriting an existing path: $marker" >&2
+    return 1
+  fi
+}
+
+# Removes the ownership marker from $1 if it belongs to this directory (marker
+# content equals the canonical path), then removes $1 if it is empty. An
+# existing directory without a valid marker is never removed: it may hold user
+# data. Returns 0 when the directory was removed or did not exist, non-zero on
+# unexpected errors.
+audit_cleanup_owned_dir() {
+  local dir=$1 marker content real entry count=0
+  marker=$(audit_output_marker "$dir")
+  if [ -L "$marker" ] || [ -e "$marker" ]; then
+    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+      echo "error: unsafe output directory marker: $marker" >&2
+      return 1
+    fi
+    content=$(cat -- "$marker" 2>/dev/null) || return 1
+    content=${content%$'\n'}
+    if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
+      return 1
+    fi
+    if [ "$content" != "$real" ]; then
+      echo "error: output directory marker belongs to a different directory: $marker" >&2
+      return 1
+    fi
+    for entry in "$dir"/* "$dir"/.*; do
+      # Dangling symlink counts as unknown content.
+      if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+        echo "error: refusing to remove marker: dangling symlink in directory: $entry" >&2
+        return 1
+      fi
+      [ -e "$entry" ] || continue
+      case $(basename -- "$entry") in
+        .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
+        *) count=$((count + 1)) ;;
+      esac
+    done
+    if [ "$count" -gt 0 ]; then
+      echo "error: refusing to remove marker from non-empty directory: $dir" >&2
+      return 1
+    fi
+    rm -f -- "$marker" || return 1
+  fi
+  rmdir -- "$dir" || return 1
+}
+
+# Prints the first path component of $1 that is a symbolic link, if any. Only
+# components that already exist on disk are checked, so a path we are about to
+# create through an existing symlink component is refused before any directory
+# is created through the link.
+#
+# The path is split without word splitting or glob expansion, so paths with
+# spaces, *, ?, [, ] are handled safely. Relative paths are converted to
+# absolute form without resolving symlinks, so a symlink component is not lost.
+path_has_symlink_component() {
+  local path=$1 prefix="" component rest
+
+  case $path in
+    /*) ;;
+    *) path="$PWD/$path" ;;
+  esac
+
+  rest=$path
+  while [ -n "$rest" ]; do
+    case $rest in
+      */*)
+        component=${rest%%/*}
+        rest=${rest#*/}
+        ;;
+      *)
+        component=$rest
+        rest=""
+        ;;
+    esac
+    [ -z "$component" ] && continue
+    prefix="$prefix/$component"
+    if [ -L "$prefix" ]; then
+      printf '%s\n' "$prefix"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# prepare_safe_output_dir <requested-path> <variable-name>
+# Validates that a directory used for generated coverage output is safe to
+# clean and prints its canonical path. Refuses empty paths, symbolic links,
+# filesystem roots, the repository root, parents of the repository, anything
+# inside .git, the home directory, and arbitrary directories inside the
+# repository. Inside the repository only .audit and its subdirectories are
+# allowed, so the local scripts/audit.sh workflow keeps working.
+#
+# Before creating anything, every existing path component is checked for
+# symbolic links so that mkdir -p can never create directories through a link
+# and write outside the intended location. The canonical physical path is
+# checked after resolution as well.
+#
+# An already existing directory is additionally required to carry a valid
+# ownership marker whose content matches its canonical path, so a directory
+# that these scripts did not create (a system temporary directory, a folder of
+# the user, a directory of another program) is never cleaned even when its
+# path passes every check above.
+prepare_safe_output_dir() {
+  local requested=$1 name=${2:-output directory}
+  local repo_real resolved home_real existed=0 rejected="" symlink_prefix
+
+  while [ "${requested%/}" != "$requested" ] && [ "$requested" != "/" ]; do
+    requested=${requested%/}
+  done
+  if [ -z "$requested" ]; then
+    echo "error: $name must not be empty" >&2
+    return 1
+  fi
+  if [ -L "$requested" ]; then
+    echo "error: $name must not be a symbolic link: $requested" >&2
+    return 1
+  fi
+  if symlink_prefix=$(path_has_symlink_component "$requested"); then
+    echo "error: $name path component is a symbolic link: $symlink_prefix" >&2
+    return 1
+  fi
+  if [ -e "$requested" ]; then
+    if [ ! -d "$requested" ]; then
+      echo "error: $name is not a directory: $requested" >&2
+      return 1
+    fi
+    existed=1
+  fi
+
+  if ! repo_real=$(cd -- "$AUDIT_REPO_ROOT" 2>/dev/null && pwd -P); then
+    echo "error: repository root does not exist: $AUDIT_REPO_ROOT" >&2
+    return 1
+  fi
+  if ! mkdir -p -- "$requested"; then
+    echo "error: cannot create $name: $requested" >&2
+    return 1
+  fi
+  if [ ! -d "$requested" ]; then
+    echo "error: $name is not a directory: $requested" >&2
+    [ "$existed" -eq 1 ] || rmdir -- "$requested" 2>/dev/null || true
+    return 1
+  fi
+  if ! resolved=$(cd -- "$requested" && pwd -P); then
+    echo "error: cannot resolve $name: $requested" >&2
+    [ "$existed" -eq 1 ] || rmdir -- "$requested" 2>/dev/null || true
+    return 1
+  fi
+
+  case $resolved in
+    / | // | /cygdrive | /[A-Za-z] | /[A-Za-z]/)
+      rejected="filesystem root"
+      ;;
+  esac
+  if [ -z "$rejected" ] && [ "$resolved" = "$repo_real" ]; then
+    rejected="repository root"
+  fi
+  if [ -z "$rejected" ]; then
+    case $repo_real in
+      "$resolved"/*) rejected="parent of the repository" ;;
+    esac
+  fi
+  if [ -z "$rejected" ]; then
+    case $resolved in
+      "$repo_real/.git" | "$repo_real/.git"/*) rejected="inside .git" ;;
+    esac
+  fi
+  if [ -z "$rejected" ] && [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+    home_real=$(cd -- "$HOME" 2>/dev/null && pwd -P) || home_real=""
+    if [ -n "$home_real" ] && [ "$resolved" = "$home_real" ]; then
+      rejected="home directory"
+    fi
+  fi
+  if [ -z "$rejected" ]; then
+    case $resolved in
+      "$repo_real"/*)
+        case $resolved in
+          "$repo_real/.audit" | "$repo_real/.audit"/*) ;;
+          *) rejected="inside the repository outside .audit" ;;
+        esac
+        ;;
+    esac
+  fi
+
+  if [ -z "$rejected" ] && [ "$existed" -eq 1 ] && ! audit_dir_is_owned "$resolved"; then
+    rejected="directory is not owned by the CI scripts (no valid ${AUDIT_OUTPUT_MARKER_NAME} marker inside it)"
+  fi
+
+  if [ -n "$rejected" ]; then
+    echo "error: refusing to use $name ($rejected): $resolved" >&2
+    if [ "$existed" -eq 0 ]; then
+      rmdir -- "$requested" 2>/dev/null || true
+    fi
+    return 1
+  fi
+
+  if ! audit_mark_output_dir "$resolved"; then
+    if [ "$existed" -eq 0 ]; then
+      rmdir -- "$requested" 2>/dev/null || true
+    fi
+    return 1
+  fi
+
+  printf '%s\n' "$resolved"
+}
+
+# ---------------------------------------------------------------------------
+# Backend coverage
+# ---------------------------------------------------------------------------
+
+# Renders the backend coverage summary for GitHub Actions. When the backend
+# script produced a report, its machine-generated Markdown summary is reused.
+# Otherwise the recorded Coverage row explains why coverage is unavailable.
+render_coverage_summary() {
+  local results=${1:-${AUDIT_RESULTS_FILE:-}}
+  local coverage=${2:-${AUDIT_COVERAGE_DIR:-}}
+  local row="" status="" detail=""
+
+  if [ -n "$coverage" ] && [ -f "$coverage/coverage-summary.md" ]; then
+    cat -- "$coverage/coverage-summary.md"
+    return 0
+  fi
+
+  if [ -n "$results" ] && [ -f "$results" ]; then
+    row=$(awk -F'\t' '
+      $1 == "Backend" && $2 == "Coverage" { last = $3 "\t" $4 }
+      END { if (last != "") print last }
+    ' "$results")
+  fi
+  if [ -n "$row" ]; then
+    status=${row%%$'\t'*}
+    detail=${row#*$'\t'}
+  fi
+
+  case $status in
+    "Not Configured")
+      echo 'Coverage: Not Configured — .NET test projects not found.'
+      ;;
+    "Failed")
+      echo "Coverage: Failed — ${detail:-coverage report generation failed.}"
+      ;;
+    "Passed")
+      echo "Coverage: Passed — ${detail:-coverage report generated.}"
+      ;;
+    "Not Verified")
+      echo "Coverage: Not Verified — ${detail:-coverage could not be verified.}"
+      ;;
+    "")
+      echo 'Coverage: Not Verified — backend checks did not record coverage.'
+      ;;
+    *)
+      echo "Coverage: $status — ${detail:-no details.}"
+      ;;
+  esac
+}
+
+# Splits a frontend coverage detail string of the form
+# "project: <root>; <message>" and prints its parts as TSV.
+frontend_coverage_detail_parts() {
+  local detail=$1 project="." rest=$1
+  case $detail in
+    "project: "*)
+      project=${detail#project: }
+      project=${project%%;*}
+      case $detail in
+        *"; "*) rest=${detail#project: *; } ;;
+      esac
+      ;;
+  esac
+  printf '%s\t%s\n' "$project" "$rest"
+}
+
+# Renders Frontend coverage results recorded by scripts/ci/frontend.sh for
+# GitHub Actions. Every project row is taken from the TSV results file, and
+# percentages come from the real coverage-summary.json parsed by frontend.sh.
+render_frontend_coverage_summary() {
+  local results=${1:-${AUDIT_RESULTS_FILE:-}}
+  local rows="" check status detail count=0 i project rest parts
+  local checks=() statuses=() details=()
+
+  if [ -z "$results" ] || [ ! -f "$results" ]; then
+    return 0
+  fi
+
+  rows=$(awk -F'\t' '
+    $1 == "Frontend" && ($2 == "Coverage" || $2 ~ /^Coverage \(/) {
+      last[$2] = $3 "\t" $4
+    }
+    END { for (key in last) print key "\t" last[key] }
+  ' "$results" | LC_ALL=C sort)
+  [ -n "$rows" ] || return 0
+
+  while IFS=$'\t' read -r check status detail; do
+    [ -n "$check" ] || continue
+    checks+=("$check")
+    statuses+=("$status")
+    details+=("$detail")
+  done <<<"$rows"
+  count=${#checks[@]}
+
+  parts=$(frontend_coverage_detail_parts "${details[0]}")
+  project=${parts%%$'\t'*}
+  rest=${parts#*$'\t'}
+
+  if [ "$count" -eq 1 ]; then
+    case ${statuses[0]} in
+      "Not Configured")
+        echo 'Coverage: Not Configured — package.json does not define test:coverage.'
+        return 0
+        ;;
+      "Failed")
+        echo "Coverage: Failed — ${rest:-frontend coverage report generation failed.}"
+        return 0
+        ;;
+      "Not Verified")
+        echo "Coverage: Not Verified — ${rest:-frontend coverage could not be verified.}"
+        return 0
+        ;;
+    esac
+  fi
+
+  echo '### Frontend coverage'
+  echo ''
+  for ((i = 0; i < count; i++)); do
+    parts=$(frontend_coverage_detail_parts "${details[i]}")
+    project=${parts%%$'\t'*}
+    rest=${parts#*$'\t'}
+    case ${statuses[i]} in
+      "Passed")
+        printf -- '- **%s** — %s\n' "$project" "$rest"
+        ;;
+      "Failed")
+        printf -- '- **%s**: Failed — %s\n' "$project" "${rest:-frontend coverage report generation failed.}"
+        ;;
+      "Not Configured")
+        printf -- '- **%s**: Not Configured — package.json does not define test:coverage.\n' "$project"
+        ;;
+      *)
+        printf -- '- **%s**: %s — %s\n' "$project" "${statuses[i]}" "${rest:-no details}"
+        ;;
+    esac
+  done
+}
