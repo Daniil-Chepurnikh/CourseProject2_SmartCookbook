@@ -120,18 +120,56 @@ clear_frontend_coverage_output() {
       echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
       return 1
     fi
-    # Remove only if CI owns it and all contents are known generated artifacts.
-    if audit_dir_is_owned "$dir" && coverage_dir_is_generated_only "$dir"; then
+    # Remove only if CI owns it (valid ownership marker) and all contents are
+    # known generated artifacts or the marker itself. Without a marker but with
+    # exclusively generated artifacts, the directory is also safe to remove
+    # because test:coverage will regenerate it from scratch.
+    if audit_dir_is_owned "$dir"; then
+      # Validation pass: every entry must be a known generated artifact or the
+      # marker. Unknown files, directories, symlinks and dangling symlinks
+      # cause refusal before anything is deleted.
       local entry name
       for entry in "$dir"/* "$dir"/.*; do
-        [ -e "$entry" ] || continue
+        # Symlinks (including dangling ones) are never safe to delete.
+        if [ -L "$entry" ]; then
+          echo "error: refusing to delete symlink: $entry" >&2
+          return 1
+        fi
+        # Entries that glob matches but -e cannot resolve (broken junctions
+        # or symlinks on some platforms) are unknown content.
+        if [ ! -e "$entry" ]; then
+          echo "error: refusing to delete unknown content: $entry" >&2
+          return 1
+        fi
         name=$(basename -- "$entry")
         case $name in
-          .|..|"$AUDIT_OUTPUT_MARKER_NAME"|index.html|coverage-summary.json|lcov.info)
-            rm -rf -- "$entry" || return 1
+          .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
+          index.html|coverage-summary.json|lcov.info)
+            if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+              echo "error: refusing to delete $entry: not a regular file" >&2
+              return 1
+            fi
             ;;
           src)
-            rm -rf -- "$entry" || return 1
+            if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+              echo "error: refusing to delete $entry: not a directory" >&2
+              return 1
+            fi
+            local sub
+            for sub in "$entry"/* "$entry"/.*; do
+              [ -e "$sub" ] || continue
+              case $(basename -- "$sub") in
+                .|..) ;;
+                *.html)
+                  if [ -L "$sub" ] || [ ! -f "$sub" ]; then
+                    echo "error: refusing to delete $sub: not a regular HTML file" >&2
+                    return 1
+                  fi
+                  ;;
+                *) echo "error: refusing to delete unknown content: $sub" >&2
+                   return 1 ;;
+              esac
+            done
             ;;
           *)
             echo "error: refusing to delete unknown content in coverage directory: $entry" >&2
@@ -139,7 +177,16 @@ clear_frontend_coverage_output() {
             ;;
         esac
       done
+      # Deletion pass: all entries verified safe.
+      for entry in "$dir"/* "$dir"/.*; do
+        [ -e "$entry" ] || continue
+        rm -rf -- "$entry" || return 1
+      done
       rmdir -- "$dir" || return 1
+      return 0
+    fi
+    if coverage_dir_is_generated_only "$dir"; then
+      rm -rf -- "$dir" || return 1
       return 0
     fi
     echo "error: refusing to delete coverage directory without CI ownership marker or with unknown content: $dir" >&2
@@ -156,17 +203,20 @@ clear_frontend_coverage_output() {
 coverage_dir_is_generated_only() {
   local dir=$1 entry name has_html=0 has_json=0
   for entry in "$dir"/* "$dir"/.*; do
-    # Dangling symlink: exists as a link but target missing -> unknown content.
-    if [ -L "$entry" ] && [ ! -e "$entry" ]; then
+    # Symlinks (including dangling ones) are never safe to delete.
+    if [ -L "$entry" ]; then
       return 1
     fi
-    [ -e "$entry" ] || continue
+    # Entries that glob matches but -e cannot resolve are unknown content.
+    if [ ! -e "$entry" ]; then
+      return 1
+    fi
     name=$(basename -- "$entry")
     case $name in
-      .|..|"$AUDIT_OUTPUT_MARKER_NAME")
+      .|..)
         ;;
       index.html|coverage-summary.json|lcov.info)
-        if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+        if [ ! -f "$entry" ]; then
           return 1
         fi
         [ "$name" = "index.html" ] && has_html=1
@@ -177,19 +227,23 @@ coverage_dir_is_generated_only() {
         return 1
         ;;
       src)
-        if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+        if [ ! -d "$entry" ]; then
           return 1
         fi
         local sub
         for sub in "$entry"/* "$entry"/.*; do
-          if [ -L "$sub" ] && [ ! -e "$sub" ]; then
+          # Symlinks inside src/ are not safe.
+          if [ -L "$sub" ]; then
             return 1
           fi
-          [ -e "$sub" ] || continue
+          # Entries that glob matches but -e cannot resolve are unknown.
+          if [ ! -e "$sub" ]; then
+            return 1
+          fi
           case $(basename -- "$sub") in
             .|..) ;;
             *.html)
-              if [ -L "$sub" ] || [ ! -f "$sub" ]; then
+              if [ ! -f "$sub" ]; then
                 return 1
               fi
               ;;
@@ -559,10 +613,11 @@ main() {
 
   if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
     # Keep the artifact path absent when no project produced a coverage report.
-    # Remove the projects subdirectory, then the service directory only if it is
+    # Remove the projects subdirectory (CI-owned, created by
+    # prepare_frontend_coverage), then the service directory only if it is
     # empty (or contained only the CI ownership marker). User data is never
     # removed.
-    rmdir -- "$AUDIT_FRONTEND_COVERAGE_DIR/projects" 2>/dev/null || true
+    rm -rf -- "$AUDIT_FRONTEND_COVERAGE_DIR/projects" 2>/dev/null || true
     audit_cleanup_owned_dir "$AUDIT_FRONTEND_COVERAGE_DIR" >/dev/null 2>&1 || true
   fi
 
