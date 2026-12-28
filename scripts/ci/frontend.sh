@@ -105,7 +105,6 @@ record_scripts_not_verified() {
 clear_frontend_coverage_output() {
   local root=$1
   local dir=$root/coverage
-  echo "DEBUG_CCO: dir=$dir exists=$([ -e "$dir" ] && echo yes || echo no) is_link=$([ -L "$dir" ] && echo yes || echo no)" >&2
   if [ -L "$dir" ]; then
     echo "error: refusing to clean symbolic link coverage directory: $dir" >&2
     return 1
@@ -121,23 +120,16 @@ clear_frontend_coverage_output() {
       echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
       return 1
     fi
-    # Remove only if CI owns it (valid ownership marker) and all contents are
-    # known generated artifacts or the marker itself. Without a marker but with
-    # exclusively generated artifacts, the directory is also safe to remove
-    # because test:coverage will regenerate it from scratch.
+    # CI-owned directory: validate all entries before deleting anything.
+    # Preserve unknown content; clean only known generated artifacts + marker.
     if audit_dir_is_owned "$dir"; then
-      # Validation pass: every entry must be a known generated artifact or the
-      # marker. Unknown files, directories, symlinks and dangling symlinks
-      # cause refusal before anything is deleted.
       local entry name
+      # Validation pass.
       for entry in "$dir"/* "$dir"/.*; do
-        # Symlinks (including dangling ones) are never safe to delete.
         if [ -L "$entry" ]; then
           echo "error: refusing to delete symlink: $entry" >&2
           return 1
         fi
-        # Entries that glob matches but -e cannot resolve (broken junctions
-        # or symlinks on some platforms) are unknown content.
         if [ ! -e "$entry" ]; then
           echo "error: refusing to delete unknown content: $entry" >&2
           return 1
@@ -146,29 +138,38 @@ clear_frontend_coverage_output() {
         case $name in
           .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
           index.html|coverage-summary.json|lcov.info)
-            if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+            if [ ! -f "$entry" ]; then
               echo "error: refusing to delete $entry: not a regular file" >&2
               return 1
             fi
             ;;
           src)
-            if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+            if [ ! -d "$entry" ]; then
               echo "error: refusing to delete $entry: not a directory" >&2
               return 1
             fi
             local sub
             for sub in "$entry"/* "$entry"/.*; do
-              [ -e "$sub" ] || continue
+              if [ -L "$sub" ]; then
+                echo "error: refusing to delete symlink: $sub" >&2
+                return 1
+              fi
+              if [ ! -e "$sub" ]; then
+                echo "error: refusing to delete unknown content: $sub" >&2
+                return 1
+              fi
               case $(basename -- "$sub") in
                 .|..) ;;
                 *.html)
-                  if [ -L "$sub" ] || [ ! -f "$sub" ]; then
+                  if [ ! -f "$sub" ]; then
                     echo "error: refusing to delete $sub: not a regular HTML file" >&2
                     return 1
                   fi
                   ;;
-                *) echo "error: refusing to delete unknown content: $sub" >&2
-                   return 1 ;;
+                *)
+                  echo "error: refusing to delete unknown content: $sub" >&2
+                  return 1
+                  ;;
               esac
             done
             ;;
@@ -186,7 +187,10 @@ clear_frontend_coverage_output() {
       rmdir -- "$dir" || return 1
       return 0
     fi
-    if coverage_dir_is_generated_only "$dir"; then
+    # Non-CI-owned directory: clean everything only if all entries are known
+    # generated coverage artifacts (so test:coverage can regenerate from
+    # scratch). Refuse if any unknown content is present.
+    if coverage_dir_is_all_known_artifacts "$dir"; then
       rm -rf -- "$dir" || return 1
       return 0
     fi
@@ -196,26 +200,25 @@ clear_frontend_coverage_output() {
   return 0
 }
 
-# True when $1 contains exclusively generated coverage artifacts:
-# index.html, coverage-summary.json, optional lcov.info as regular files;
-# optional src/ as a regular directory containing only regular .html files;
-# plus the CI ownership marker. Anything else (directories, symlinks,
-# dangling symlinks, unknown files) causes refusal.
-coverage_dir_is_generated_only() {
+# True when $1 contains exclusively known generated coverage artifacts:
+# index.html, coverage-summary.json, lcov.info as regular files; src/ as a
+# regular directory containing only regular .html files. The CI ownership
+# marker is NOT required here: this function is used for non-CI-owned
+# directories that test:coverage will regenerate from scratch. Both index.html
+# and coverage-summary.json must be present; a partial report (only one of
+# them) is ambiguous and is left untouched.
+coverage_dir_is_all_known_artifacts() {
   local dir=$1 entry name has_html=0 has_json=0
   for entry in "$dir"/* "$dir"/.*; do
-    # Symlinks (including dangling ones) are never safe to delete.
     if [ -L "$entry" ]; then
       return 1
     fi
-    # Entries that glob matches but -e cannot resolve are unknown content.
     if [ ! -e "$entry" ]; then
       return 1
     fi
     name=$(basename -- "$entry")
     case $name in
-      .|..)
-        ;;
+      .|..) ;;
       index.html|coverage-summary.json|lcov.info)
         if [ ! -f "$entry" ]; then
           return 1
@@ -224,7 +227,6 @@ coverage_dir_is_generated_only() {
         [ "$name" = "coverage-summary.json" ] && has_json=1
         ;;
       coverage)
-        # Nested coverage/ directory is not a recognised CI artifact.
         return 1
         ;;
       src)
@@ -233,11 +235,9 @@ coverage_dir_is_generated_only() {
         fi
         local sub
         for sub in "$entry"/* "$entry"/.*; do
-          # Symlinks inside src/ are not safe.
           if [ -L "$sub" ]; then
             return 1
           fi
-          # Entries that glob matches but -e cannot resolve are unknown.
           if [ ! -e "$sub" ]; then
             return 1
           fi

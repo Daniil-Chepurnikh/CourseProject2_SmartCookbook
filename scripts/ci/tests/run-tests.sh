@@ -1407,7 +1407,7 @@ test_frontend_clear_coverage_output() {
   local func="$TMP_ROOT/frontend-clear-func.sh"
   sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >"$func"
-  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+  sed -n '/^coverage_dir_is_all_known_artifacts() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >>"$func"
   # shellcheck disable=SC1090
   . "$func"
@@ -1553,7 +1553,7 @@ test_frontend_clear_coverage_output_unsafe_structures() {
   local func="$TMP_ROOT/frontend-clear-func.sh"
   sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >"$func"
-  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+  sed -n '/^coverage_dir_is_all_known_artifacts() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >>"$func"
   # shellcheck disable=SC1090
   . "$func"
@@ -1909,7 +1909,7 @@ test_frontend_clear_coverage_output_marker() {
   local func="$TMP_ROOT/frontend-clear-func.sh"
   sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >"$func"
-  sed -n '/^coverage_dir_is_generated_only() {/,/^}/p' \
+  sed -n '/^coverage_dir_is_all_known_artifacts() {/,/^}/p' \
     "$SCRIPTS_DIR/frontend.sh" >>"$func"
   # shellcheck disable=SC1090
   . "$func"
