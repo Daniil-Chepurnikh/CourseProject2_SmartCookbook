@@ -17,6 +17,9 @@ TESTS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 SCRIPTS_DIR=$(cd -- "$TESTS_DIR/.." && pwd)
 REPO_ROOT=$(cd -- "$SCRIPTS_DIR/../.." && pwd)
 
+# shellcheck source=../../scripts/ci/lib.sh
+. "$SCRIPTS_DIR/lib.sh"
+
 if ! command -v node >/dev/null 2>&1; then
   echo "error: node is required to run these tests" >&2
   exit 1
@@ -1400,6 +1403,9 @@ test_frontend_clear_coverage_output() {
 ' >"$CASE_DIR/coverage/index.html"
   printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
 ' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real_generated
+  cov_real_generated=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real_generated" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
   if ! clear_frontend_coverage_output "$CASE_DIR"; then
     echo "  FAIL: generated coverage directory should be cleared" >&2
     return 1
@@ -1490,6 +1496,9 @@ test_frontend_clear_coverage_output() {
 ' >"$CASE_DIR/coverage/index.html"
   printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
 ' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real_repeat
+  cov_real_repeat=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real_repeat" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
   if ! clear_frontend_coverage_output "$CASE_DIR"; then
     echo "  FAIL: first generated coverage clear should succeed" >&2
     return 1
@@ -1503,6 +1512,282 @@ test_frontend_clear_coverage_output() {
     echo "  FAIL: repeated clear on missing directory should be accepted" >&2
     return 1
   fi
+}
+
+# Tests clear_frontend_coverage_output with ownership marker requirements:
+# a foreign coverage/ with report files but no marker is never deleted;
+# a valid marker allows deletion; wrong/symlink/directory markers are refused.
+test_frontend_clear_coverage_output_marker() {
+  # Extract clear_frontend_coverage_output (lib.sh is already sourced globally
+  # for audit_dir_is_owned / audit_output_marker).
+  local func="$TMP_ROOT/frontend-clear-func.sh"
+  sed -n '/^clear_frontend_coverage_output() {/,/^}/p' \
+    "$SCRIPTS_DIR/frontend.sh" >"$func"
+  # shellcheck disable=SC1090
+  . "$func"
+
+  # Foreign coverage/ with index.html, coverage-summary.json AND a user file,
+  # but NO ownership marker: all three files must be preserved.
+  new_case frontend_clear_foreign_three_files
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  printf 'user data
+' >"$CASE_DIR/coverage/user-file.txt"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: foreign coverage/ without marker should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/index.html" ] || {
+    echo "  FAIL: index.html was deleted" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/coverage/coverage-summary.json" ] || {
+    echo "  FAIL: coverage-summary.json was deleted" >&2
+    return 1
+  }
+  [ -f "$CASE_DIR/coverage/user-file.txt" ] || {
+    echo "  FAIL: user file was deleted" >&2
+    return 1
+  }
+
+  # Same foreign coverage/ with a valid ownership marker: deletion succeeds.
+  new_case frontend_clear_foreign_with_marker
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real
+  cov_real=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with valid marker should be deleted" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/coverage" ]; then
+    echo "  FAIL: coverage/ with valid marker was not removed" >&2
+    return 1
+  fi
+
+  # Marker with wrong content: deletion refused, files preserved.
+  new_case frontend_clear_wrong_marker
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  printf 'not-a-real-path
+' >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with wrong marker content should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/coverage/index.html" ] || {
+    echo "  FAIL: index.html was deleted with wrong marker" >&2
+    return 1
+  }
+
+  # Marker that is a symlink: deletion refused.
+  new_case frontend_clear_marker_symlink
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage" "$CASE_DIR/victim"
+  printf 'keep
+' >"$CASE_DIR/victim/keep.txt"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  require_dir_symlink "$CASE_DIR/victim" "$CASE_DIR/coverage/$OUTPUT_MARKER_NAME" || return 1
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with symlink marker should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/victim/keep.txt" ] || {
+    echo "  FAIL: symlink target modified" >&2
+    return 1
+  }
+
+  # Marker that is a directory: deletion refused.
+  new_case frontend_clear_marker_dir
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage/$OUTPUT_MARKER_NAME" "$CASE_DIR/victim-dir"
+  printf 'keep
+' >"$CASE_DIR/victim-dir/keep.txt"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  if clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: coverage/ with directory marker should be refused" >&2
+    return 1
+  fi
+  [ -f "$CASE_DIR/victim-dir/keep.txt" ] || {
+    echo "  FAIL: marker-as-directory content modified" >&2
+    return 1
+  }
+
+  # Repeated run on already-removed directory is accepted.
+  new_case frontend_clear_marker_repeat
+  export AUDIT_REPO_ROOT="$CASE_DIR"
+  git init -q "$CASE_DIR"
+  mkdir -p "$CASE_DIR/coverage"
+  printf '<html></html>
+' >"$CASE_DIR/coverage/index.html"
+  printf '{"total":{"lines":{"covered":1,"total":2,"pct":50}}}
+' >"$CASE_DIR/coverage/coverage-summary.json"
+  local cov_real2
+  cov_real2=$(cd -- "$CASE_DIR/coverage" && pwd -P) || return 1
+  printf '%s\n' "$cov_real2" >"$CASE_DIR/coverage/$OUTPUT_MARKER_NAME"
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: first clear with marker should succeed" >&2
+    return 1
+  fi
+  if [ -e "$CASE_DIR/coverage" ]; then
+    echo "  FAIL: coverage/ was not removed" >&2
+    return 1
+  fi
+  if ! clear_frontend_coverage_output "$CASE_DIR"; then
+    echo "  FAIL: repeated clear on missing directory should be accepted" >&2
+    return 1
+  fi
+}
+
+# Tests path_has_symlink_component with relative paths and special characters.
+test_path_has_symlink_component_special() {
+  local symlink_dir="$TMP_ROOT/symlink-special"
+  rm -rf -- "$symlink_dir"
+  mkdir -p "$symlink_dir/target"
+  mkdir -p "$symlink_dir/'dir with space'"
+  mkdir -p "$symlink_dir/'dir*with*glob'"
+  mkdir -p "$symlink_dir/'dir?with?q'"
+  printf 'keep
+' >"$symlink_dir/target/keep.txt"
+
+  # Helper: assert path_has_symlink_component reports the given symlink.
+  expect_symlink() {
+    local case_name=$1 input_path=$2 expected_prefix=$3
+    local actual
+    actual=$(cd -- "$TMP_ROOT" && path_has_symlink_component "$input_path" 2>/dev/null) || true
+    [ "$actual" = "$expected_prefix" ] || {
+      echo "  FAIL: path_has_symlink_component($case_name) expected [$expected_prefix], got [$actual]" >&2
+      return 1
+    }
+  }
+
+  # Helper: assert path_has_symlink_component finds no symlink.
+  expect_no_symlink() {
+    local case_name=$1 input_path=$2
+    local actual
+    actual=$(cd -- "$TMP_ROOT" && path_has_symlink_component "$input_path" 2>/dev/null) || true
+    [ -z "$actual" ] || {
+      echo "  FAIL: path_has_symlink_component($case_name) expected no symlink, got [$actual]" >&2
+      return 1
+    }
+  }
+
+  # Absolute path with symlink in last component.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-last" || return 1
+  expect_symlink "absolute-last" "$symlink_dir/link-last" "$symlink_dir/link-last"
+
+  # Absolute path with symlink in parent component.
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/link-parent" || return 1
+  expect_symlink "absolute-parent" "$symlink_dir/link-parent/x" "$symlink_dir/link-parent"
+
+  # Relative path with symlink component (converted to absolute internally).
+  expect_symlink "relative-parent" "symlink-special/link-parent/x" "$symlink_dir/link-parent"
+
+  # Path with spaces - no symlink expected.
+  expect_no_symlink "space-path" "$symlink_dir/'dir with space'/file"
+
+  # Path with glob characters - no symlink expected, no glob expansion.
+  expect_no_symlink "glob-path" "$symlink_dir/'dir*with*glob'/file"
+  expect_no_symlink "question-path" "$symlink_dir/'dir?with?q'/file"
+
+  # Path with brackets - no symlink expected.
+  expect_no_symlink "bracket-path" "$symlink_dir/'dir[with]brackets'/file"
+
+  # Nested components: symlink deep in the path.
+  mkdir -p "$symlink_dir/a/b"
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/a/b/link-deep" || return 1
+  expect_symlink "nested-deep" "$symlink_dir/a/b/link-deep/x" "$symlink_dir/a/b/link-deep"
+
+  # No symlink in a clean path.
+  expect_no_symlink "clean-path" "$symlink_dir/a/b/file"
+}
+
+# Tests frontend service directory cleanup: when no project produces a report,
+# the empty service directory (with ownership marker) is removed; when foreign
+# files remain, they are preserved together with a valid marker.
+test_frontend_service_dir_cleanup() {
+  # No project produced a report: service directory removed entirely.
+  new_case frontend_service_empty_cleanup
+  local service_dir="$CASE_DIR/.audit/frontend-coverage"
+  mkdir -p "$service_dir"
+  local svc_real
+  svc_real=$(cd -- "$service_dir" && pwd -P) || return 1
+  printf '%s\n' "$svc_real" >"$service_dir/$OUTPUT_MARKER_NAME"
+  # Simulate end-of-main cleanup for an empty service directory.
+  rmdir -- "$service_dir/projects" 2>/dev/null || true
+  audit_cleanup_owned_dir "$service_dir" >/dev/null 2>&1 || true
+  if [ -e "$service_dir" ]; then
+    echo "  FAIL: empty service directory with marker was not removed" >&2
+    return 1
+  fi
+
+  # Foreign files in service directory: they are preserved with the marker.
+  new_case frontend_service_foreign_files_kept
+  local service_dir2="$CASE_DIR/.audit/frontend-coverage2"
+  mkdir -p "$service_dir2"
+  local svc_real2
+  svc_real2=$(cd -- "$service_dir2" && pwd -P) || return 1
+  printf '%s\n' "$svc_real2" >"$service_dir2/$OUTPUT_MARKER_NAME"
+  printf 'foreign
+' >"$service_dir2/foreign.txt"
+  rmdir -- "$service_dir2/projects" 2>/dev/null || true
+  audit_cleanup_owned_dir "$service_dir2" >/dev/null 2>&1 || true
+  if [ -e "$service_dir2" ]; then
+    echo "  NOTE: service directory not empty (foreign file + marker), rmdir did not remove it" >&2
+  fi
+  [ -f "$service_dir2/foreign.txt" ] || {
+    echo "  FAIL: foreign file in service directory was removed" >&2
+    return 1
+  }
+  [ -f "$service_dir2/$OUTPUT_MARKER_NAME" ] || {
+    echo "  FAIL: marker was removed although foreign files remain" >&2
+    return 1
+  }
+
+  # Wrong marker: cleanup refuses, directory and contents preserved.
+  new_case frontend_service_wrong_marker
+  local service_dir3="$CASE_DIR/.audit/frontend-coverage3"
+  mkdir -p "$service_dir3"
+  printf 'wrong-path
+' >"$service_dir3/$OUTPUT_MARKER_NAME"
+  printf 'keep
+' >"$service_dir3/keep.txt"
+  if audit_cleanup_owned_dir "$service_dir3"; then
+    echo "  FAIL: cleanup with wrong marker should refuse" >&2
+    return 1
+  fi
+  [ -f "$service_dir3/keep.txt" ] || {
+    echo "  FAIL: directory content removed on wrong marker" >&2
+    return 1
+  }
+  [ -f "$service_dir3/$OUTPUT_MARKER_NAME" ] || {
+    echo "  FAIL: marker removed on wrong marker" >&2
+    return 1
+  }
 }
 
 test_frontend_coverage_multi_project_no_overwrite() {
@@ -1873,12 +2158,13 @@ test_prepare_safe_output_dir_path_symlinks() {
   require_dir_symlink "$symlink_dir/.git-fixture" "$symlink_dir/link-git" || return 1
   expect_reject gitdir "$symlink_dir/link-git/coverage" "symbolic link"
 
-  # Nested combination: link -> real dir containing another link.
+  # Nested combination: nested-link -> nested-real, nested-real/inner-link -> target.
+  # Both links must really exist; symlink creation errors are not hidden.
   mkdir -p "$symlink_dir/nested-real/inner"
-  require_dir_symlink "$symlink_dir/nested-real/inner" "$symlink_dir/nested-link/inner" 2>/dev/null || true
-  mkdir -p "$symlink_dir/nested-link"
+  mkdir -p "$symlink_dir/target"
   require_dir_symlink "$symlink_dir/nested-real" "$symlink_dir/nested-link" || return 1
-  expect_reject nested "$symlink_dir/nested-link/inner/coverage" "symbolic link"
+  require_dir_symlink "$symlink_dir/target" "$symlink_dir/nested-real/inner-link" || return 1
+  expect_reject nested "$symlink_dir/nested-link/inner-link/coverage" "symbolic link"
 
   # No leftover directories were created by rejected runs.
   if [ -e "$symlink_dir/link-last/coverage" ] || \
@@ -2264,10 +2550,13 @@ run_test test_frontend_coverage_package_managers
 run_test test_frontend_coverage_validation_and_errors
 run_test test_frontend_coverage_directory_safety
 run_test test_frontend_clear_coverage_output
+run_test test_frontend_clear_coverage_output_marker
 run_test test_frontend_coverage_multi_project_no_overwrite
 run_test test_backend_coverage_directory_safety
 run_test test_prepare_safe_output_dir_path_symlinks
+run_test test_path_has_symlink_component_special
 run_test test_coverage_directory_ownership
+run_test test_frontend_service_dir_cleanup
 run_test test_sqlfluff_integration_contract
 
 # Audit-system tests live in their own file because they build full fixture

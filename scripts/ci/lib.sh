@@ -818,20 +818,76 @@ audit_mark_output_dir() {
   printf '%s\n' "$dir" >"$marker" || return 1
 }
 
+# Removes the ownership marker from $1 if it belongs to this directory (marker
+# content equals the canonical path), then removes $1 if it is empty. An
+# existing directory without a valid marker is never removed: it may hold user
+# data. Returns 0 when the directory was removed or did not exist, non-zero on
+# unexpected errors.
+audit_cleanup_owned_dir() {
+  local dir=$1 marker content real entry count=0
+  marker=$(audit_output_marker "$dir")
+  if [ -e "$marker" ]; then
+    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+      echo "error: unsafe output directory marker: $marker" >&2
+      return 1
+    fi
+    content=$(cat -- "$marker" 2>/dev/null) || return 1
+    content=${content%$'\n'}
+    if ! real=$(cd -- "$dir" 2>/dev/null && pwd -P); then
+      return 1
+    fi
+    if [ "$content" != "$real" ]; then
+      echo "error: output directory marker belongs to a different directory: $marker" >&2
+      return 1
+    fi
+    # Only remove the marker when the directory contains nothing but the
+    # marker itself. Foreign files must never be exposed by removing it.
+    for entry in "$dir"/* "$dir"/.*; do
+      [ -e "$entry" ] || continue
+      case $(basename -- "$entry") in
+        .|..|"$AUDIT_OUTPUT_MARKER_NAME") ;;
+        *) count=$((count + 1)) ;;
+      esac
+    done
+    if [ "$count" -gt 0 ]; then
+      echo "error: refusing to remove marker from non-empty directory: $dir" >&2
+      return 1
+    fi
+    rm -f -- "$marker" || return 1
+  fi
+  rmdir -- "$dir" 2>/dev/null || true
+}
+
 # Prints the first path component of $1 that is a symbolic link, if any. Only
 # components that already exist on disk are checked, so a path we are about to
 # create through an existing symlink component is refused before any directory
 # is created through the link.
+#
+# The path is split without word splitting or glob expansion, so paths with
+# spaces, *, ?, [, ] are handled safely. Relative paths are converted to
+# absolute form without resolving symlinks, so a symlink component is not lost.
 path_has_symlink_component() {
-  local path=$1 prefix="" part
-  local old_ifs=$IFS
-  IFS='/'
-  # shellcheck disable=SC2086
-  set -- $path
-  IFS=$old_ifs
-  for part do
-    [ -z "$part" ] && continue
-    prefix="$prefix/$part"
+  local path=$1 prefix="" component rest
+
+  case $path in
+    /*) ;;
+    *) path="$PWD/$path" ;;
+  esac
+
+  rest=$path
+  while [ -n "$rest" ]; do
+    case $rest in
+      */*)
+        component=${rest%%/*}
+        rest=${rest#*/}
+        ;;
+      *)
+        component=$rest
+        rest=""
+        ;;
+    esac
+    [ -z "$component" ] && continue
+    prefix="$prefix/$component"
     if [ -L "$prefix" ]; then
       printf '%s\n' "$prefix"
       return 0

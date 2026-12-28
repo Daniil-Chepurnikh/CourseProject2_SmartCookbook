@@ -65,9 +65,9 @@ record_scripts_not_verified() {
 
 # Removes stale coverage output of the current project before test:coverage
 # runs, so results left from an earlier run can never be mistaken for fresh
-# coverage. Only the project's own coverage directory is touched. Tracked Git
-# files and symbolic links are never removed, and an unsafe coverage directory
-# is reported as an error instead of being silently deleted.
+# coverage. Only a directory that CI itself created (valid ownership marker)
+# is removed: an existing directory without a valid marker may hold user data
+# and is never deleted. Tracked Git files and symbolic links are never removed.
 clear_frontend_coverage_output() {
   local root=$1
   local dir=$root/coverage
@@ -87,11 +87,11 @@ clear_frontend_coverage_output() {
       echo "error: refusing to delete tracked Git files from coverage directory: $dir" >&2
       return 1
     fi
-    # Only remove a directory that looks like a generated coverage report: it
-    # must contain the HTML report and the machine-readable summary. Anything
-    # else is treated as unknown user content and left untouched.
-    if [ ! -s "$dir/index.html" ] || [ ! -s "$dir/coverage-summary.json" ]; then
-      echo "error: refusing to delete coverage directory without a generated report: $dir" >&2
+    # Only remove a directory that CI itself created: it must carry a valid
+    # ownership marker whose content matches the canonical path. A directory
+    # with report files but no marker is treated as unknown user content.
+    if ! audit_dir_is_owned "$dir"; then
+      echo "error: refusing to delete coverage directory without CI ownership marker: $dir" >&2
       return 1
     fi
     rm -rf -- "$dir" || return 1
@@ -278,6 +278,9 @@ run_test_scripts() {
     if run_check "$SECTION" "test:coverage$LABEL_SUFFIX" "$root" \
       "${runner[@]}" run test:coverage; then
       if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
+        # Mark the freshly generated coverage directory as CI-owned so that a
+        # later run can safely remove it as stale output.
+        audit_mark_output_dir "$root/coverage" >/dev/null 2>&1 || true
         collect_frontend_coverage "$root" || true
       fi
     else
@@ -452,8 +455,11 @@ main() {
 
   if [ "$FRONTEND_COVERAGE_READY" -eq 1 ]; then
     # Keep the artifact path absent when no project produced a coverage report.
+    # Remove the projects subdirectory, then the service directory only if it is
+    # empty (or contained only the CI ownership marker). User data is never
+    # removed.
     rmdir -- "$AUDIT_FRONTEND_COVERAGE_DIR/projects" 2>/dev/null || true
-    rmdir -- "$AUDIT_FRONTEND_COVERAGE_DIR" 2>/dev/null || true
+    audit_cleanup_owned_dir "$AUDIT_FRONTEND_COVERAGE_DIR" >/dev/null 2>&1 || true
   fi
 
   if audit_run_failed; then
