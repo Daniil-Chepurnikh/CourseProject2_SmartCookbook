@@ -6,7 +6,7 @@
 
 | Параметр | Значение |
 | --- | --- |
-| Ревизия | `a6dce09024a1eee362819d9859fc0dd08e5fe7d7` |
+| Ревизия | `23015b330f5b6bbf8dc06d0a800b4c7272920894` |
 | Ветка | `master` |
 
 ## Результаты проверок
@@ -19,6 +19,7 @@
 | Backend | build (Release) | Passed | log: Backend-build-Release.log |
 | Backend | format | Passed | log: Backend-format.log |
 | Backend | Tests | Not Configured | no test project found (Microsoft.NET.Test.Sdk or <IsTestProject>true) |
+| Backend | Coverage | Not Configured | no .NET test projects found |
 | Frontend | Project detection | Not Configured | no package.json found outside generated directories; frontend checks are not applicable yet |
 | Backend | NuGet vulnerabilities | Passed | no vulnerable packages found, log: nuget-vulnerabilities-CourseProject2-SmartCookbook-slnx.log |
 | Frontend | dependency audit | Not Configured | no package.json found |
@@ -31,6 +32,7 @@
 | Область | Проверка | Состояние | Причина |
 | --- | --- | --- | --- |
 | Backend | Tests | Not Configured | no test project found (Microsoft.NET.Test.Sdk or <IsTestProject>true) |
+| Backend | Coverage | Not Configured | no .NET test projects found |
 | Frontend | Project detection | Not Configured | no package.json found outside generated directories; frontend checks are not applicable yet |
 | Frontend | dependency audit | Not Configured | no package.json found |
 
